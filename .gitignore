@@ -1,0 +1,37 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Local environment & secrets
+.env
+
+# Node.js / 前端依赖与产物
+node_modules/
+*.tsbuildinfo
+.vite/
+
+# web 内嵌空仓库备份（已由根仓库统一管理）
+web/.git-disabled/
+
+# Scrapy runtime artifacts
+.scrapy/
+data/
+
+# Test / tooling caches
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# IDE
+.idea/
+
+# 本地构建的 MinIO 二进制（通过 scripts/fetch_minio_binaries.ps1 获取）
+docker/bin/

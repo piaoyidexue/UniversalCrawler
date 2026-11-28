@@ -1,0 +1,56 @@
+[project]
+name = "universalcrawler"
+version = "0.1.0"
+description = "通用网页采集系统：Scrapy + scrapy-playwright + PostgreSQL + MinIO（ELT 架构）"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "alembic>=1.20.1",
+    "asyncpg>=0.32.0",
+    "fastapi>=0.165.0",
+    "httpx>=0.28.1",
+    "minio>=7.2.20",
+    "passlib>=1.9.5",
+    "pydantic>=2.14.4",
+    "pydantic-settings>=2.16.3",
+    "pyjwt>=2.15.1",
+    "scrapy>=2.20.0",
+    "scrapy-playwright>=0.0.48",
+    "sqlalchemy>=2.1.9",
+    "trafilatura>=2.4.0",
+    "uvicorn[standard]>=0.54.0",
+    "w3lib>=2.6.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "ruff>=0.17.6",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["crawler", "tests"]
+# README 为设计文档，文档内代码片段不参与 lint/format 门禁。
+# 用 extend-exclude 追加而非覆盖 ruff 默认排除（含 .venv）：
+# 容器内无 .git 时无法依赖 .gitignore 排除 .venv，必须由默认规则保留。
+extend-exclude = ["README.md"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
+ignore = ["B008", "B904", "RUF012"]
+# 中文文档注释中的全角标点不属于“歧义字符”，统一放行
+allowed-confusables = [
+    "、", "，", "。", "；", "：", "“", "”", "‘", "’",
+    "（", "）", "—", "–", "…", "·", "×", "→", "≥", "≤",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+# 集成测试依赖全局 SQLAlchemy 异步连接池：整个会话共享同一事件循环，
+# 避免 function 级循环关闭后连接池中的连接绑定到已关闭循环。
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
+testpaths = ["tests"]

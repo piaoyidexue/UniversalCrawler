@@ -1,0 +1,288 @@
+# 部署文件说明：
+# - PostgreSQL 16.4 使用官方镜像，配置健康检查与 Asia/Shanghai 时区。
+# - MinIO 官方已下架 Docker Hub/Quay 公开镜像（2026-09），本编排改用
+#   docker/minio.Dockerfile 基于官方 GitHub Releases 二进制本地构建，
+#   仍保持 `docker compose up -d` 一键拉起 + minio-init 自动初始化体验。
+# - 应用容器（crawler / worker / api / crawl-dispatcher）共用根目录 Dockerfile
+#   构建的同一镜像，按命令区分角色；web 为前端镜像（web/Dockerfile）。
+# - 默认 `docker compose up -d --build` 拉起完整后台：
+#   postgres + minio + minio-init + api + crawl-dispatcher + web（8080 单入口），
+#   worker 按 profile 启用：docker compose --profile worker up -d worker
+#
+# 网络出站策略说明：
+# - crawl-dispatcher 需出站拉取目标网站：出站流量在应用层受 SSRF 四层校验
+#   （协议白名单 / 私网 IP 拦截 / 3xx 重定向复检 / Playwright should_abort_request），
+#   无法访问环回、私网与云元数据地址。生产环境建议为 dispatcher 单独划
+#   crawl_egress_net（bridge），并配合宿主机防火墙做 egress 白名单：
+#   仅放行 TCP 80/443，阻断 RFC1918 / 169.254.169.254 / 100.64.0.0/10 等敏感网段，
+#   形成网络层最后一道兑底（应用层校验依然保留）。
+# - worker（离线解析）本身零出站需求，生产环境建议为其单独划 internal-only
+#   网络（internal: true），从网络层彻底切断出站。
+# - api / web 仅需访问 internal_net 内服务，无出站需求。
+
+services:
+  postgres:
+    image: postgres:16.4
+    container_name: crawler-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: crawler
+      POSTGRES_USER: crawler
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      TZ: Asia/Shanghai
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U crawler -d crawler"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - internal_net
+
+  minio:
+    build:
+      context: docker
+      dockerfile: minio.Dockerfile
+    image: universalcrawler/minio:RELEASE.2025-09-07T16-13-09Z
+    container_name: crawler-minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - internal_net
+
+  # 一次性初始化容器：等待 MinIO 健康后自动创建 Bucket 与业务 AK/SK 账号
+  # （复用 minio 镜像，覆盖入口为初始化脚本）
+  minio-init:
+    image: universalcrawler/minio:RELEASE.2025-09-07T16-13-09Z
+    container_name: crawler-minio-init
+    restart: "no"
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "/usr/local/bin/minio-init.sh"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY}
+      MINIO_BUCKET: ${MINIO_BUCKET}
+      MINIO_ENDPOINT_INIT: http://minio:9000
+    networks:
+      - internal_net
+
+  # ---- 应用容器（根目录 Dockerfile 构建，crawler/worker 共用镜像） ----
+
+  # 一次性采集 Runner：创建任务并拉起 CrawlerProcess，结束后容器退出。
+  # entrypoint 固定为 crawler.cli，run 时直接传子命令参数（默认值见下方 command）：
+  #   docker compose --profile crawler run --rm crawler crawl \
+  #     --name demo --seeds https://example.com --max-pages 100
+  # 或完全覆盖入口执行其它命令：
+  #   docker compose --profile crawler run --rm --entrypoint python crawler \
+  #     -m pytest tests/e2e -q
+  crawler:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: universalcrawler/app:latest
+    container_name: crawler-runner
+    profiles: ["crawler"]
+    restart: "no"
+    # 无头浏览器渲染需要较大的 /dev/shm（同时保留 --disable-dev-shm-usage 双保险）
+    shm_size: "2gb"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      PG_DSN: postgresql+asyncpg://crawler:${POSTGRES_PASSWORD}@postgres:5432/crawler
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY}
+      MINIO_SECURE: "false"
+      MINIO_BUCKET: ${MINIO_BUCKET}
+      TZ: Asia/Shanghai
+    volumes:
+      # JOBDIR 断点续爬数据（data/jobs/task_{id}）
+      - crawler_jobs:/app/data
+    entrypoint: ["python", "-m", "crawler.cli"]
+    command:
+      - crawl
+      - --name
+      - ${CRAWL_NAME:-example-demo}
+      - --seeds
+      - ${CRAWL_SEEDS:-https://example.com}
+      - --max-depth
+      - ${CRAWL_MAX_DEPTH:-3}
+      - --max-pages
+      - ${CRAWL_MAX_PAGES:-50}
+      - --render-mode
+      - ${CRAWL_RENDER_MODE:-auto}
+      - --log-level
+      - ${CRAWL_LOG_LEVEL:-INFO}
+    networks:
+      - internal_net
+
+  # 常驻离线解析 Worker：SKIP LOCKED 消费 crawl_parse_task，支持多实例水平扩展。
+  # 用法：docker compose --profile worker up -d worker
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: universalcrawler/app:latest
+    container_name: crawler-worker
+    profiles: ["worker"]
+    restart: unless-stopped
+    shm_size: "2gb"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      PG_DSN: postgresql+asyncpg://crawler:${POSTGRES_PASSWORD}@postgres:5432/crawler
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY}
+      MINIO_SECURE: "false"
+      MINIO_BUCKET: ${MINIO_BUCKET}
+      TZ: Asia/Shanghai
+    command: ["python", "-m", "crawler.workers.parse_worker"]
+    networks:
+      - internal_net
+
+  # ---- 后台服务（T6.14：默认随 compose up 启动） ----
+
+  # FastAPI 后台：启动前自动执行 Alembic 迁移，随后常驻 API 进程。
+  # 仅加入 internal_net，不向宿主机暴露端口（统一经 web/8080 反代访问）。
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: universalcrawler/app:latest
+    container_name: crawler-api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      PG_DSN: postgresql+asyncpg://crawler:${POSTGRES_PASSWORD}@postgres:5432/crawler
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY}
+      MINIO_SECURE: "false"
+      MINIO_BUCKET: ${MINIO_BUCKET}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-change_me_admin_password}
+      JWT_SECRET: ${JWT_SECRET:-change_me_jwt_secret_at_least_32_bytes_long}
+      JWT_EXPIRE_MINUTES: ${JWT_EXPIRE_MINUTES:-480}
+      # 生产环境严禁配置 SSRF 豁免（默认空 = 拦截全部私网/环回/元数据地址）
+      SSRF_ALLOWED_HOSTS: ${SSRF_ALLOWED_HOSTS:-}
+      API_CORS_ORIGINS: ${API_CORS_ORIGINS:-http://localhost:8080}
+      TZ: Asia/Shanghai
+    volumes:
+      # 与 crawl-dispatcher 共享：api 读取 data/logs/task_{id}.log 提供日志流 API
+      - crawler_jobs:/app/data
+    command: ["sh", "-c", "alembic upgrade head && uvicorn crawler.api.app:app --host 0.0.0.0 --port 8000"]
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=3)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - internal_net
+
+  # CrawlDispatcher 任务分发守护器：轮询 pending 任务并拉起采集子进程
+  # （含 Chromium 依赖；JOBDIR 断点续爬数据与日志经 crawler_jobs 卷持久化，
+  # 并与 api 共享日志目录）。出站网络策略见文件头部说明。
+  crawl-dispatcher:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: universalcrawler/app:latest
+    container_name: crawler-dispatcher
+    restart: unless-stopped
+    shm_size: "2gb"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+      api:
+        condition: service_healthy
+    environment:
+      PG_DSN: postgresql+asyncpg://crawler:${POSTGRES_PASSWORD}@postgres:5432/crawler
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY}
+      MINIO_SECURE: "false"
+      MINIO_BUCKET: ${MINIO_BUCKET}
+      DISPATCHER_POLL_INTERVAL: ${DISPATCHER_POLL_INTERVAL:-2.0}
+      DISPATCHER_MAX_WORKERS: ${DISPATCHER_MAX_WORKERS:-2}
+      DISPATCHER_HEARTBEAT_TIMEOUT: ${DISPATCHER_HEARTBEAT_TIMEOUT:-30}
+      TZ: Asia/Shanghai
+    volumes:
+      # JOBDIR 断点续爬数据（data/jobs/task_{id}）与任务日志（data/logs/task_{id}.log）
+      - crawler_jobs:/app/data
+    command: ["python", "-m", "crawler.workers.crawl_dispatcher"]
+    networks:
+      - internal_net
+
+  # 前端统一入口（Nginx）：静态托管 + /api 反向代理至 api 服务。
+  # 浏览器访问 http://localhost:8080 即可使用完整后台系统。
+  web:
+    build:
+      context: web
+      dockerfile: Dockerfile
+    image: universalcrawler/web:latest
+    container_name: crawler-web
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "${WEB_PORT:-8080}:80"
+    networks:
+      - internal_net
+
+volumes:
+  postgres_data:
+  minio_data:
+  crawler_jobs:
+
+networks:
+  internal_net:
+    driver: bridge

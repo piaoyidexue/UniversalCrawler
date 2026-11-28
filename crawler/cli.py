@@ -1,0 +1,206 @@
+"""CLI 任务入口：创建任务记录、校验种子 SSRF、动态拼装参数拉起 CrawlerProcess。
+
+用法示例：
+    uv run python -m crawler.cli crawl \
+        --name 技术文章采集 \
+        --seeds https://example.com \
+        --max-depth 3 --max-pages 100 --render-mode auto
+
+支持 Ctrl+C 中断后使用同一 JOBDIR（data/jobs/task_{id}）断点续爬。
+"""
+
+import argparse
+import asyncio
+import json
+import sys
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from scrapy.crawler import CrawlerProcess
+from scrapy.utils.project import get_project_settings
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
+
+from crawler.core.config import settings
+from crawler.core.ssrf_guard import is_safe_url_sync
+from crawler.core.url_normalizer import normalize_url
+from crawler.spiders.general_spider import GeneralSpider
+from crawler.storage import repositories
+
+RENDER_MODES = {"http", "browser", "auto"}
+
+# JOBDIR/日志目录错定项目根：无论进程 CWD 在哪，断点续爬与日志流路径一致
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _extract_allowed_domains(seed_urls: list[str]) -> list[str]:
+    domains = []
+    for url in seed_urls:
+        host = urlsplit(url).hostname
+        if host and host.lower() not in domains:
+            domains.append(host.lower())
+    return domains
+
+
+def _validate_seeds(seed_urls: list[str]) -> None:
+    """种子 URL 合法性 + SSRF 安全校验（协议白名单 + 私网 IP 拦截）。"""
+    for url in seed_urls:
+        scheme = urlsplit(url).scheme.lower()
+        if scheme not in ("http", "https"):
+            raise SystemExit(f"seed url must be http/https: {url}")
+        if not is_safe_url_sync(url):
+            raise SystemExit(f"seed url blocked by SSRF guard: {url}")
+
+
+async def _create_task(args, seed_urls: list[str], allowed_domains: list[str]) -> int:
+    # 必须使用 NullPool 独立引擎：建任务运行在 asyncio.run 的临时事件循环中，
+    # 若使用全局池化 engine，循环结束后残留连接会绑定到已关闭的 loop，
+    # 污染后续 CrawlerProcess 的 Reactor 事件循环（Event loop is closed）。
+    engine = create_async_engine(str(settings.pg_dsn), poolclass=NullPool)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with factory() as session:
+            return await repositories.TaskRepository.create_task(
+                session,
+                task_name=args.name,
+                seed_urls=seed_urls,
+                allowed_domains=allowed_domains,
+                scope=args.scope,
+                max_depth=args.max_depth,
+                max_pages=args.max_pages,
+                render_mode=args.render_mode,
+            )
+    finally:
+        await engine.dispose()
+
+
+def cmd_crawl(args) -> None:
+    seed_urls = [normalize_url(u) for u in args.seeds.split(",")]
+    allowed_domains = _extract_allowed_domains(seed_urls)
+    _validate_seeds(seed_urls)
+
+    # 建任务记录（需在 Reactor 启动前完成异步 DB 操作）
+    task_id = asyncio.run(_create_task(args, seed_urls, allowed_domains))
+    jobdir = str(PROJECT_ROOT / "data" / "jobs" / f"task_{task_id}")
+    print(f"task {task_id} created, jobdir={jobdir}")
+
+    # 必须在项目 settings 基础上覆盖：直接传 dict 会丢失 middleware/pipelines 配置
+    scrapy_settings = get_project_settings()
+    scrapy_settings.set("CLOSESPIDER_PAGECOUNT", args.max_pages, priority="cmdline")
+    scrapy_settings.set("JOBDIR", jobdir, priority="cmdline")
+    scrapy_settings.set("LOG_LEVEL", args.log_level.upper(), priority="cmdline")
+
+    process = CrawlerProcess(settings=scrapy_settings)
+    # 直接传 Spider 类：传全路径字符串会被 spider_loader 当作 spider 名查找而报 KeyError
+    process.crawl(
+        GeneralSpider,
+        task_id=task_id,
+        seed_urls=seed_urls,
+        allowed_domains=allowed_domains,
+        max_depth=args.max_depth,
+        render_mode=args.render_mode,
+    )
+    process.start()  # 阻塞直至爬取结束（支持 Ctrl+C 优雅退出）
+
+
+async def _prepare_task_for_run(task_id: int) -> dict:
+    """读取任务配置并一次性消费 retry_urls 清单（NullPool 独立引擎）。
+
+    返回任务行 dict，并在 config 中注入 `retry_urls`（读后即从 DB 删除，
+    避免每次续爬重复重试已处理清单）。
+    """
+    engine = create_async_engine(str(settings.pg_dsn), poolclass=NullPool)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with factory() as session:
+            row = await repositories.TaskRepository.get_task(session, task_id)
+            if row is None:
+                raise SystemExit(f"task {task_id} not found")
+            data = dict(row._mapping)
+            config = data.get("config") or {}
+            retry_urls = config.pop("retry_urls", None) or []
+            data["retry_urls"] = retry_urls
+            if retry_urls:
+                await session.execute(
+                    text("UPDATE crawl_task SET config = CAST(:config AS jsonb) WHERE id = :tid"),
+                    {"config": json.dumps(config, ensure_ascii=False), "tid": task_id},
+                )
+                await session.commit()
+            return data
+    finally:
+        await engine.dispose()
+
+
+def cmd_run(args) -> None:
+    """按 task_id 读取任务配置并启动采集（供 CrawlDispatcher 子进程拉起）。
+
+    与 cmd_crawl 的区别：不新建任务，而是复用已存在的任务记录与 JOBDIR
+    （paused -> pending 恢复后断点续爬）。
+    """
+    task = asyncio.run(_prepare_task_for_run(args.task_id))
+    config = task.get("config") or {}
+    seed_urls = config.get("seed_urls") or []
+    allowed_domains = config.get("allowed_domains") or _extract_allowed_domains(seed_urls)
+    retry_urls = task.get("retry_urls") or []
+    _validate_seeds(seed_urls)
+    if not seed_urls and not retry_urls:
+        raise SystemExit(f"task {args.task_id} has no seed_urls in config")
+
+    jobdir = str(PROJECT_ROOT / "data" / "jobs" / f"task_{args.task_id}")
+    print(f"task {args.task_id} starting, jobdir={jobdir}")
+
+    # 必须在项目 settings 基础上覆盖：直接传 dict 会丢失 middleware/pipelines 配置
+    scrapy_settings = get_project_settings()
+    scrapy_settings.set("CLOSESPIDER_PAGECOUNT", task["max_pages"], priority="cmdline")
+    scrapy_settings.set("JOBDIR", jobdir, priority="cmdline")
+    scrapy_settings.set("LOG_LEVEL", args.log_level.upper(), priority="cmdline")
+
+    process = CrawlerProcess(settings=scrapy_settings)
+    # 直接传 Spider 类：传全路径字符串会被 spider_loader 当作 spider 名查找而报 KeyError
+    process.crawl(
+        GeneralSpider,
+        task_id=args.task_id,
+        seed_urls=seed_urls,
+        allowed_domains=allowed_domains,
+        max_depth=task["max_depth"],
+        render_mode=task["render_mode"],
+        retry_urls=retry_urls,
+    )
+    process.start()  # 阻塞直至爬取结束（SIGTERM 触发 Scrapy 优雅关闭并保存 JOBDIR）
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="universalcrawler", description="UniversalCrawler 采集任务入口"
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    crawl = sub.add_parser("crawl", help="创建并启动一个采集任务")
+    crawl.add_argument("--name", required=True, help="任务名称")
+    crawl.add_argument("--seeds", required=True, help="种子 URL（逗号分隔）")
+    crawl.add_argument("--scope", default="domain", choices=["domain", "host"], help="域名授权范围")
+    crawl.add_argument("--max-depth", type=int, default=3, help="最大抓取深度")
+    crawl.add_argument(
+        "--max-pages", type=int, default=1000, help="最大页数（CLOSESPIDER_PAGECOUNT）"
+    )
+    crawl.add_argument(
+        "--render-mode", default="auto", choices=sorted(RENDER_MODES), help="渲染模式"
+    )
+    crawl.add_argument("--log-level", default="INFO", help="日志级别")
+    crawl.set_defaults(func=cmd_crawl)
+
+    run = sub.add_parser("run", help="按 task_id 读取任务配置并启动采集（dispatcher 拉起）")
+    run.add_argument("--task-id", type=int, required=True, help="任务 ID")
+    run.add_argument("--log-level", default="INFO", help="日志级别")
+    run.set_defaults(func=cmd_run)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = build_parser().parse_args(argv)
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
