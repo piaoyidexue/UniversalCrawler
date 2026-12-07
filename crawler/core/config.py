@@ -49,7 +49,7 @@ class Settings(BaseSettings):
     download_delay: float = Field(default=1.0, validation_alias="DOWNLOAD_DELAY")
     download_timeout: int = Field(default=30, validation_alias="DOWNLOAD_TIMEOUT")
     download_maxsize: int = Field(default=5 * 1024 * 1024, validation_alias="DOWNLOAD_MAXSIZE")
-    closespider_pagecount: int = Field(default=1000, validation_alias="CLOSESPIDER_PAGECOUNT")
+    closespider_pagecount: int = Field(default=1000, validation_alias="CLOSE SPIDER_PAGECOUNT")
 
     # ParseWorker 参数
     parse_worker_batch_size: int = Field(default=20, validation_alias="PARSE_WORKER_BATCH_SIZE")

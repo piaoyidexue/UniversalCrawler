@@ -167,4 +167,127 @@ AI Agent 在编写或重构代码时，**严禁违反以下 6 条铁律**：
 - 不要引入 Redis / Celery / Kafka（V1 队列完全由 Scrapy `JOBDIR` 和 PG `SKIP LOCKED` 承担）。
 - 不要引入全功能管理后台前端或复杂认证绕过逻辑（如打码平台、强反爬对抗）。
 - 不要引入依赖本地浏览器的 Scrapling Fetcher（动态渲染已统一由 `scrapy-playwright` 负责）。
+
+---
+
+## 8. 学信网反爬结论与 EOL 替代数据源（2026-12 实验结论）
+
+### 学信网（gaokao.chsi.com.cn）不可采集——已实验确认
+
+学信网由**瑞数信息（RiverSecurity）动态安全 + 阿里云 WAF** 双层防护。经 12 组实验（含真实 Chrome + 真实
+登录 Cookie + headful + 系统代理组合）全部被拦截（412 挑战页 / 39 字节空壳 / 400），结论：
+
+- 瑞数检测的是 **CDP 自动化通道本身**，其信任 Cookie 与浏览器环境指纹绑定，**无法移植**到 Playwright/Scrapy；
+- 不要继续投入学信网采集对抗（绕过成本高于价值，且存在法律风险）。
+
+### EOL（中国教育在线·掌上高考）替代数据源
+
+采集目标已切换为公开数据源（已验证 200 直出 JSON / HTML，普通 HTTP 即可抓取）：
+
+| 数据源 | 内容 | 采集方式 |
+|---|---|---|
+| `api.eol.cn` JSON 接口 | 院校库、专业分数线、院校分数线 | `EolApiSpider`（自动分页） |
+| `gaokao.eol.cn` 页面 | 招生章程等文章页 | `GeneralSpider` |
+
+**JSON 接口结构**：`https://api.eol.cn/gkcx/api/?uri=apidata/api/gk/<接口>&page=N&size=M`
+返回 `{"code":"0000","data":{"item":[...],"numFound":N}}`。可用 uri：
+- `apidata/api/gk/school/lists` 院校库（~2988 所，numFound 准确，150 页）
+- `apidata/api/gk/score/special` 专业分数线（numFound 固定为 **10000 截断值**，实际 ~200 页，超出后接口返回 `data: []` 空 list）
+- `apidata/api/gk/score/province` 院校分数线（同上，numFound 截断、~200 页）
+- `apidata/api/gk/school/detail` **不可用**（返回 1064 接口版本不存在）
+- 限流：接口对非浏览器 UA 可能返 503，默认 UA `UniversalCrawler/1.2` 可正常采集；`size` 固定 20（传 100 返回空）
+
+**接入实现**（见 `crawler/spiders/eol_api_spider.py`、`crawler/parser/eol_json_parser.py`）：
+- `EolApiSpider` 继承 `GeneralSpider`：按 `numFound/size` 计算总页数自动翻页（仅更新 `page` 参数），
+  JSON body 落库 `content_type=application/json`；`code != "0000"` 或非法 JSON 记为失败页。
+- **空数据页终止**：`data` 非 dict 或 `item` 为空时视为分页终止信号（numFound 截断值的实际边界），
+  不落库空页、不再产下一页。
+- `ParseWorker` 按 `content_type` 分派：`application/json` -> `EolJsonParser`（`page_type=eol_json`、
+  `parser_version=eol-json-v1`），**跳过 HTML 启发式分类**（parsel 对 JSON 调 `.css()` 会抛异常）。
+- `cli.py` 按种子域名自动选 Spider：全部种子属于 `api.eol.cn` 时用 `EolApiSpider`，否则 `GeneralSpider`。
+- 任务示例（API 或 CLI 均可）：seed `https://api.eol.cn/gkcx/api/?page=1&size=20&uri=apidata/api/gk/school/lists`，
+  `render_mode=http`（JSON 无需浏览器渲染）。
+
+### 任务终态语义（closespider 原因）
+
+`spider_closed` 退出原因中 `finished` 与配置上限触发的 `closespider_pagecount / closespider_itemcount /
+closespider_timeout` 均映射为 `completed`（任务健康、达到上限提前收尾）；其余原因映射 `failed` 并写
+`last_error` 与异常流水。语义定义在 `crawler/core/task_manager.py::final_status_for_reason`，修改需同步更新
+`tests/unit/test_task_manager_reason.py`。
+
+### 掌上高考招生快讯数据通道（static-data.gaokao.cn）
+
+`gaokao.eol.cn/e_html/gk/zszc/` 的章程链接全部指向 `www.gaokao.cn/school/{id}/sturule`（SPA 壳），但页面
+数据实际来自阿里云 OSS 静态 JSON 通道，**无需 Playwright，普通 HTTP 直抓**（无反爬）：
+
+- 列表：`https://static-data.gaokao.cn/www/2.0/school/{school_id}/news/list.json?a=www.gaokao.cn`，
+  `data` 为条目数组（`id/school_id/type/title/year/update_time`），每校最多 100 条（超出截断）。
+- 详情：`https://static-data.gaokao.cn/www/2.0/school/{school_id}/news/{type}/{news_id}.json?a=www.gaokao.cn`，
+  `data.content` 为章程 HTML 全文。
+- 快讯类型映射（68000=招生简章、68002=本科招生章程、68003=自主招生、68004=高水平运动员/艺术团、
+  68005=艺术类、68008=保送生、68009=招生计划、68017/68022=招生信息等），见 `gk_news_spider.py::NEWS_TYPE_NAMES`。
+- 接入实现：`GkNewsSpider`（继承 `EolApiSpider`，列表页扩散详情页）+ `GkNewsJsonParser`（`page_type=gk_news`、
+  `parser_version=gk-news-v1`，列表/详情同解析器按 `data` 结构区分）；`ParseWorker` 按 host 分派，
+  `cli.py` 按种子域名自动选 Spider。年份过滤由 spider 参数 `min_year`（默认 2017，新高考元年）控制。
+
+### 掌上高考一分一段表数据通道（2026-12 探测结论）
+
+志愿填报三大频道（位次表/选科要求/招生计划）实测结论，详见 `scripts/probe_gaokao_channels.py`：
+
+- **位次表（一分一段）**：`https://static-data.gaokao.cn/www/2.0/section2021/{year}/{province_id}/{type_id}/{level_id}/lists.json?a=www.gaokao.cn`，
+  无签名直抓；单页 300~530 条分数段（`score/num/total/rank_range/batch_name/controlscore/appositive_fraction`，
+  appositive_fraction 为近两年同位分换算）。枚举字典
+  `https://static-data.gaokao.cn/www/2.0/section2021/dicScoreSection.json`
+  （`{province}.{year}.{type_key|level}`），全量 623 个组合（29 省 × 2016~2026）。
+  种子生成：`uv run python scripts/generate_section_seeds.py --province 13 --out <json>`（缺省省 = 全量 623）。
+  接入：`JsonApiSpider` + `json_api_config={"pagination":"none","list_path":"data.list"}`；
+  已验证河北 24 种子试采 24/24 成功、0 失败。
+- **选科要求**：已全量采集的 `api.eol.cn` 专业分数线（`score/special`）自带 `sg_info/sg_sxk/sg_type/sg_name`，无需新采集。
+- **招生计划**：不可直抓——`api-gaokao.zjzw.cn/apidata/web` 的 `v1/plan/*` 即使逆向出 signsafe 签名
+  （`md5(base64(HmacSHA1(url去协议, "D23ABC@#56")))`）也存在重放/环境防护（同浏览器重放 404）；
+  旧接口 `schoolspecialplan/{school}/{year}/{province}.json` 已下线。需专用浏览器方案或换数据源，勿再投入纯 HTTP 对抗。
+- 附带可用静态文件（均无签名直抓）：省控线 `provinceScore.json`/`province_control.json`、
+  院校库 `school/list.json`/`list_v2.json`（含 985/211/双一流标签）、院校专业库 `school/{id}/pc_special.json`。
+
+### 掌上高考院校专业目录数据通道（2026-12 采集完成）
+
+院校开设专业目录：`https://static-data.gaokao.cn/www/2.0/school/{school_id}/pc_special.json?a=www.gaokao.cn`，
+无签名直抓，每校一个 JSON（2988 所全量，任务 655 已 0 失败采完）：
+
+- `data.special`：按专业类分组的开设专业列表，item 含 `special_name` 专业名、`special_id`（关联专业库）、
+  `limit_year` 学制、`type_name`（本科/专科）、`level2_name`/`level2_code` 学科门类、`level3_name` 专业类、
+  `xueke_rank_score` 学科评估等级（A+ 等）、`ruanke_level` 软科评级、`nation_feature` 国家级特色、
+  `nation_first_class` 一流学科、`code` 专业类代码；
+- `data.nation_feature`：国家级特色专业列表；`data.educational_strength`：学科实力指标
+  （num_doctor 博士点数、num_master 硕士点数、a_subject 一流学科数、dualclass 双一流）；
+- `data["1"]`：重点专业 TOP15；`data.special_detail`：按分组键的原始列表。
+- 种子生成：`uv run python scripts/generate_school_special_seeds.py --out <json>`（`--limit N` 试采），
+  院校 ID 来自 `school/list_v2.json`。接入：`JsonApiSpider` +
+  `json_api_config={"pagination":"none","list_path":"data.special"}`（data 为对象时整包落库）。
+
+### 通用 JSON API 采集（配置驱动，免写专用代码）
+
+新数据源若为 JSON 接口，**优先评估 JsonApiConfig 声明式接入**，而非再写专用 Spider/Parser：
+
+- 任务创建时声明 `json_api_config`（API `TaskCreateRequest` / 调度 `ScheduleTaskConfig` / CLI 均支持），
+  字段：`pagination`（`page_param`|`none`）、`page_param`、`page_size_param`（空串则不传）、`page_size`、
+  `list_path`（点分隔路径指向条目数组，如 `data.item`）、`total_path`（如 `data.numFound`，缺省以空列表页终止）、
+  `detail_url_template`（条目字段占位符拼详情 URL，如 `.../detail/{id}.json`）、`ok_code`（业务码）。
+- 实现：`JsonApiSpider`（`crawler/spiders/json_api_spider.py`，继承 `EolApiSpider`）+ `JsonApiParser`
+  （`page_type=json_api`、`parser_version=json-api-v1`）；`cli.py::_select_spider_class` 优先按
+  `json_api_config` 选 Spider。
+- 分派链路：Spider 产 Item 带 `parse_hint=json_api` -> `pg_storage` -> `crawl_parse_task.parser_type`
+  （非 auto 直通分派，不依赖 host 启发式）。
+- 安全：`detail_url_template` 域名必须属于种子域名，API 创建层强制校验（否则 422），防跨域 SSRF 扩散。
+- 兜底边界：仅覆盖常见分页 JSON 接口形态；复杂加密签名/鉴权流程仍需专用 Spider。
+
+### 已修复的高危陷阱（不要回退）
+
+- **`CLOSESPIDER_PAGECOUNT` 拼写**：`scrapy_settings.set` 的 key 拼错（如带空格）会静默失效并回落默认值
+  1000，全量任务在千页处被提前截断。修改 `cli.py::cmd_run` 时必须逐字符核对 key。
+- **asyncpg/LoopingCall 冲突**：在 Scrapy 扩展里用 Twisted `LoopingCall + defer.ensureDeferred` 调用
+  SQLAlchemy 异步会话会报 `await wasn't used with future` / `got result for unknown protocol state 3`，
+  周期性 DB 同步必须改用 `asyncio.create_task` 循环（见 `task_manager.py::_stats_loop`）。
+- **NUL 字节入库**：部分网页正文含 `\x00`（PostgreSQL `invalid byte sequence for encoding UTF8: 0x00`），
+  `parse_worker.py::_strip_nul` 在写入 `crawl_page_content` 前剥离（text 与 jsonb 元数据均需处理）。
 ```

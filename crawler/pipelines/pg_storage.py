@@ -34,6 +34,39 @@ class PostgresStoragePipeline:
         data = ItemAdapter(item)
         task_id = int(data["task_id"])
 
+        # 失败 Item：记录 crawl_url failed + last_error 并写入任务异常流水
+        # （不写页面/链接/解析任务）
+        if data.get("last_error"):
+            try:
+                async with session_factory() as session:
+                    last_error = str(data["last_error"])[:500]
+                    await repositories.TaskRepository.mark_url_failed(
+                        session,
+                        task_id=task_id,
+                        url=data["origin_url"],
+                        normalized_url=data.get("normalized_url") or data["origin_url"],
+                        depth=int(data.get("depth", 0)),
+                        last_error=last_error,
+                    )
+                    status_code = int(data.get("status_code") or 0)
+                    await repositories.ErrorRepository.record_task_error(
+                        session,
+                        task_id=task_id,
+                        stage="crawl",
+                        error_type="http_error" if status_code >= 400 else "download_error",
+                        message=last_error,
+                        context={
+                            "url": data["origin_url"],
+                            "status_code": status_code or None,
+                            "depth": int(data.get("depth", 0)),
+                        },
+                    )
+                    await session.commit()
+                self.stats.inc_value(STAT_KEY_FAILED)
+            except Exception:
+                logger.exception("failed to record url failure for %s", data.get("origin_url"))
+            return item
+
         try:
             async with session_factory() as session:
                 # 1. 当前 URL 幂等入库，取得 url_id
@@ -69,6 +102,7 @@ class PostgresStoragePipeline:
                     fetch_method=data.get("fetch_method"),
                     fetch_duration=data.get("fetch_duration"),
                     discovered_links=discovered,
+                    parse_hint=data.get("parse_hint"),
                 )
                 await session.commit()
 

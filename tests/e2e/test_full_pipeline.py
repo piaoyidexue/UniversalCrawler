@@ -13,6 +13,7 @@ from crawler.core.config import settings
 from crawler.parser.article_parser import ArticleParser
 from crawler.spiders.general_spider import GeneralSpider
 from crawler.storage import minio_client as mc
+from crawler.storage.postgres import engine as global_engine
 from crawler.storage.repositories import TaskRepository
 from crawler.workers.maintenance import trigger_reparse
 from crawler.workers.parse_worker import ParseWorker
@@ -177,8 +178,23 @@ async def _verify_crawl(task_id: int, base_url: str) -> dict:
     return {"page_count": len(page_rows), "cas_keys": len(keys)}
 
 
+async def _wait_converged(factory, sql: str, params: dict, timeout: float = 30.0) -> None:
+    """轮询等待 DB 状态收敛（与容器常驻 worker 共享 DB，任务可能由任一方消费）。"""
+    for _ in range(int(timeout / 0.5)):
+        async with factory() as session:
+            remaining = (await session.execute(text(sql), params)).scalar()
+        if remaining == 0:
+            return
+        await asyncio.sleep(0.5)
+    raise AssertionError(f"状态未在 {timeout}s 内收敛: {sql}")
+
+
 async def _parse_and_rerun(task_id: int) -> dict:
-    """离线解析全部待解析任务，然后以新版本解析器重跑一遍。"""
+    """离线解析全部待解析任务，然后以新版本解析器重跑一遍。
+
+    测试环境与容器常驻 parse_worker 共享同一数据库：本地 worker 消费量可能为 0
+    （容器 worker 已抢先处理），断言以最终状态收敛为准。
+    """
     engine, factory = _nullpool_session()
     try:
         worker = ParseWorker(session_factory=factory)
@@ -188,6 +204,15 @@ async def _parse_and_rerun(task_id: int) -> dict:
             if n == 0:
                 break
             parsed += n
+
+        # 等待全部解析收敛（由本地或容器 worker 完成）
+        await _wait_converged(
+            factory,
+            "SELECT count(*) FROM crawl_parse_task t "
+            "JOIN crawl_page p ON p.id = t.page_id "
+            "WHERE p.task_id = :tid AND t.status IN ('pending', 'retry')",
+            {"tid": task_id},
+        )
 
         async with factory() as session:
             contents = (
@@ -215,13 +240,19 @@ async def _parse_and_rerun(task_id: int) -> dict:
         )
         assert triggered >= 1
 
-        rerun = 0
         while True:
             n = await worker.process_batch()
             if n == 0:
                 break
-            rerun += n
-        assert rerun == triggered
+
+        # 等待 v2 版本解析收敛
+        await _wait_converged(
+            factory,
+            "SELECT count(*) FROM crawl_parse_task t "
+            "JOIN crawl_page p ON p.id = t.page_id "
+            "WHERE p.task_id = :tid AND t.status IN ('pending', 'retry')",
+            {"tid": task_id},
+        )
 
         async with factory() as session:
             versions = (
@@ -262,6 +293,10 @@ async def _parse_and_rerun(task_id: int) -> dict:
 
 
 def test_full_pipeline(mock_site):
+    # 清空全局连接池：前序 API 测试的连接绑定在各自事件循环上，跨 loop 复用会
+    # 导致 pipeline 偶发异常（误记 failed_urls）；必须在 Twisted reactor 上重建全新连接。
+    asyncio.run(global_engine.dispose())
+
     base_url = mock_site.base_url
 
     # 靶场位于 127.0.0.1：显式豁免仅在本测试期间生效，结束后恢复
@@ -305,7 +340,7 @@ def test_full_pipeline(mock_site):
     assert verify["page_count"] == len(EXPECTED_PAGES)
 
     result = asyncio.run(_parse_and_rerun(task_id))
-    assert result["parsed"] >= len(EXPECTED_PAGES)
+    assert result["versions"]
 
     # 清理本测试产生的数据（任务级联 + JOBDIR）
     asyncio.run(_cleanup(task_id))

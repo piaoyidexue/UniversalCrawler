@@ -45,6 +45,8 @@ class CrawlTask(Base):
     control_signal: Mapped[str | None] = mapped_column(String(20))
     worker_pid: Mapped[int | None] = mapped_column(Integer)
     heartbeat_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    # 任务级最新异常摘要（终态 failed 时必有，详见 crawl_task_error 流水）
+    last_error: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -229,4 +231,86 @@ class CrawlPageContent(Base):
             postgresql_using="gin",
             postgresql_ops={"title": "gin_trgm_ops"},
         ),
+    )
+
+
+class CrawlSchedule(Base):
+    """调度计划表（M7 自主调度）：任务模板 + interval/cron 触发规则。"""
+
+    __tablename__ = "crawl_schedule"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    schedule_type: Mapped[str] = mapped_column(String(20), nullable=False)
+    interval_seconds: Mapped[int | None] = mapped_column(Integer)
+    cron_expr: Mapped[str | None] = mapped_column(String(100))
+    # 任务模板：seed_urls/scope/max_depth/max_pages/render_mode/save_raw/ignore_query_params
+    task_config: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    next_run_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_run_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    last_task_id: Mapped[int | None] = mapped_column(Integer)
+    run_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    deleted_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (
+        # 到期领取扫描（enabled + next_run_at），排除软删除
+        Index(
+            "idx_schedule_due",
+            "enabled",
+            "next_run_at",
+            postgresql_where=deleted_at.is_(None),
+        ),
+    )
+
+
+class CrawlScheduleRun(Base):
+    """调度执行历史表（M7）：每次触发/跳过记录与产生的任务。"""
+
+    __tablename__ = "crawl_schedule_run"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    schedule_id: Mapped[int] = mapped_column(
+        ForeignKey("crawl_schedule.id", ondelete="CASCADE"), nullable=False
+    )
+    triggered_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    task_id: Mapped[int | None] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    error_message: Mapped[str | None] = mapped_column(Text)
+
+    __table_args__ = (Index("idx_schedule_run_schedule", "schedule_id", "triggered_at"),)
+
+
+class CrawlTaskError(Base):
+    """任务异常事件流水表：记录任务全生命周期异常（分发/抓取/解析/调度）。
+
+    - task_id 可空：调度触发失败等场景尚无对应任务；
+    - context 存结构化上下文（url、page_id、exit_code 等），便于排查定位。
+    """
+
+    __tablename__ = "crawl_task_error"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    task_id: Mapped[int | None] = mapped_column(
+        ForeignKey("crawl_task.id", ondelete="CASCADE"), nullable=True
+    )
+    stage: Mapped[str] = mapped_column(String(30), nullable=False)
+    error_type: Mapped[str] = mapped_column(String(50), nullable=False)
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    context: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        Index("idx_task_error_task", "task_id", "id"),
+        Index("idx_task_error_stage", "stage", "created_at"),
     )

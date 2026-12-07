@@ -6,12 +6,18 @@
 - 302 跳外域 / 内网云元数据（验证越界与 SSRF 拦截）
 - 纯 JS 动态渲染 SPA 空壳（验证 auto 模式自动切换 Playwright）
 - 含恶意 fetch 内网元数据的空壳页面（验证浏览器层 abort）
+- /gkcx/api/ JSON 分页接口（验证 EolApiSpider 分页采集与 JSON 解析链路）
 """
 
+import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qsl, urlsplit
 
 # 靶场服务只监听 127.0.0.1；E2E 测试通过 SSRF_ALLOWED_HOSTS 显式豁免
+
+# JSON 接口模拟数据：45 条院校记录（按 page/size 分页，与 api.eol.cn 结构一致）
+EOL_API_NUM_FOUND = 45
 
 
 def article_html(n: int, links: str = "") -> str:
@@ -78,8 +84,11 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _send(self, status: int, body: str, headers: dict | None = None) -> None:
         data = body.encode("utf-8")
+        content_type = "text/html; charset=utf-8"
+        if headers and "Content-Type" in headers:
+            content_type = headers.pop("Content-Type")
         self.send_response(status)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Type", content_type)
         for key, value in (headers or {}).items():
             self.send_header(key, value)
         self.send_header("Content-Length", str(len(data)))
@@ -88,6 +97,30 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.server.request_log.append(self.path)
+
+        # JSON 分页接口（模拟 api.eol.cn/gkcx/api/，按 page/size 返回 item + numFound）
+        if self.path.startswith("/gkcx/api/?"):
+            params = dict(parse_qsl(urlsplit(self.path).query, keep_blank_values=True))
+            try:
+                page = int(params.get("page", "1"))
+                size = int(params.get("size", "20"))
+            except ValueError:
+                page, size = 1, 20
+            start = (page - 1) * size
+            items = [
+                {"school_id": i, "name": f"EOL院校{i}", "province_name": "测试省"}
+                for i in range(start, min(start + size, EOL_API_NUM_FOUND))
+            ]
+            body = json.dumps(
+                {
+                    "code": "0000",
+                    "message": "成功",
+                    "data": {"item": items, "numFound": EOL_API_NUM_FOUND},
+                },
+                ensure_ascii=False,
+            )
+            self._send(200, body, {"Content-Type": "application/json; charset=utf-8"})
+            return
 
         if self.path == "/robots.txt":
             self._send(200, ROBOTS_TXT)

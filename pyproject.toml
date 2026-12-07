@@ -7,9 +7,11 @@ requires-python = ">=3.12"
 dependencies = [
     "alembic>=1.20.1",
     "asyncpg>=0.32.0",
+    "croniter>=7.0.0",
     "fastapi>=0.165.0",
     "httpx>=0.28.1",
     "minio>=7.2.20",
+    "openpyxl>=3.1.5",
     "passlib>=1.9.5",
     "pydantic>=2.14.4",
     "pydantic-settings>=2.16.3",

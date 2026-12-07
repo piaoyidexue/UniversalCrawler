@@ -24,6 +24,7 @@ from crawler.api.schemas import (
     TaskCreateRequest,
     TaskCreateResponse,
     TaskDetail,
+    TaskErrorItem,
     TaskLogResponse,
     TaskSummary,
 )
@@ -101,7 +102,7 @@ async def list_tasks(
             text(
                 f"""
                 SELECT id, task_name, task_status, scope, max_depth, max_pages, render_mode,
-                       save_raw, total_urls, crawled_urls, failed_urls,
+                       save_raw, total_urls, crawled_urls, failed_urls, last_error,
                        created_at, started_at, completed_at
                 FROM crawl_task
                 WHERE {where_sql}
@@ -139,6 +140,21 @@ async def create_task(body: TaskCreateRequest, session: DbSession) -> TaskCreate
     if not allowed_domains:
         raise HTTPException(status_code=422, detail="cannot derive allowed domains from seed urls")
 
+    # 通用 JSON API 模式：详情 URL 模板域名必须属于种子域名（防跨域/SSRF 模板）
+    json_api_config = (
+        body.json_api_config.model_dump(exclude_none=True) if body.json_api_config else None
+    )
+    if json_api_config and json_api_config.get("detail_url_template"):
+        template_host = urlsplit(json_api_config["detail_url_template"]).hostname
+        if not template_host or template_host.lower() not in allowed_domains:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "detail_url_template host must belong to seed domains: "
+                    f"{template_host or 'invalid'}"
+                ),
+            )
+
     task_id = await repositories.TaskRepository.create_task(
         session,
         task_name=body.task_name,
@@ -150,6 +166,7 @@ async def create_task(body: TaskCreateRequest, session: DbSession) -> TaskCreate
         render_mode=body.render_mode,
         save_raw=body.save_raw,
         ignore_query_params=body.ignore_query_params,
+        json_api_config=json_api_config,
     )
     logger.info("task %s created via api: %s", task_id, body.task_name)
     return TaskCreateResponse(
@@ -220,6 +237,65 @@ async def get_task_detail(task_id: int, session: DbSession) -> TaskDetail:
             ErrorStat(error_message=(r.error_message or "")[:500], count=r.cnt) for r in error_rows
         ],
         fetch_stats=[FetchMethodStat(**dict(r._mapping)) for r in fetch_rows],
+    )
+
+
+@router.get("/{task_id}/errors", response_model=PageResponse[TaskErrorItem])
+async def get_task_errors(
+    task_id: int,
+    session: DbSession,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    stage: str | None = Query(
+        default=None, description="按阶段过滤（dispatcher/crawl/parse/schedule）"
+    ),
+) -> PageResponse[TaskErrorItem]:
+    """分页查询任务全生命周期异常事件流水（最新在前，便于异常排查）。"""
+    row = await repositories.TaskRepository.get_task(session, task_id)
+    if row is None or row.deleted_at is not None:
+        raise HTTPException(status_code=404, detail="task not found")
+
+    where = ["task_id = :tid"]
+    params: dict = {"tid": task_id}
+    if stage:
+        if stage not in ("dispatcher", "crawl", "parse", "schedule"):
+            raise HTTPException(status_code=422, detail=f"invalid stage: {stage}")
+        where.append("stage = :stage")
+        params["stage"] = stage
+    where_sql = " AND ".join(where)
+
+    total = (
+        await session.execute(
+            text(f"SELECT COUNT(*) FROM crawl_task_error WHERE {where_sql}"), params
+        )
+    ).scalar_one()
+    rows = (
+        await session.execute(
+            text(
+                f"""
+                SELECT id, task_id, stage, error_type, message, context, created_at
+                FROM crawl_task_error
+                WHERE {where_sql}
+                ORDER BY id DESC
+                LIMIT :limit OFFSET :offset
+                """
+            ),
+            {**params, "limit": page_size, "offset": (page - 1) * page_size},
+        )
+    ).fetchall()
+    return PageResponse(
+        items=[
+            TaskErrorItem(
+                **{
+                    **dict(r._mapping),
+                    "context": dict(r.context) if r.context else {},
+                }
+            )
+            for r in rows
+        ],
+        total=total,
+        page=page,
+        page_size=page_size,
     )
 
 

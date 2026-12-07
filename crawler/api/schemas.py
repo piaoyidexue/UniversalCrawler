@@ -43,17 +43,43 @@ class TokenResponse(BaseModel):
 # ---- 任务管理（T6.3）----
 
 
+class JsonApiConfig(BaseModel):
+    """通用 JSON API 采集配置（声明后走 JsonApiSpider/JsonApiParser，无需新写代码）。
+
+    覆盖常见 JSON 接口形态：
+    - 分页：page_param（页码递增）或 none（单页）；
+    - 列表定位：`list_path` 点分隔路径（如 `data.item`）指向条目数组；
+    - 翻页终止：`total_path`（如 `data.numFound`）计算总页数；缺省时以空列表页终止；
+    - 详情扩散（可选）：`detail_url_template` 以条目字段占位符（如 `https://host/x/{id}.json`）
+      产详情页请求，模板域名必须属于种子域名（API 层校验）。
+    """
+
+    pagination: Literal["page_param", "none"] = "none"
+    page_param: str = Field(default="page", min_length=1, max_length=20)
+    page_size_param: str = Field(default="size", max_length=20, description="空串表示不加每页参数")
+    page_size: int = Field(default=20, ge=1, le=500)
+    list_path: str = Field(default="data", min_length=1, max_length=200)
+    total_path: str | None = Field(default=None, min_length=1, max_length=200)
+    detail_url_template: str | None = Field(default=None, min_length=1, max_length=2000)
+    ok_code: str = Field(default="0000", min_length=1, max_length=50)
+
+
 class TaskCreateRequest(BaseModel):
     """新建抓取任务请求。"""
 
     task_name: str = Field(min_length=1, max_length=200)
-    seed_urls: list[str] = Field(min_length=1, max_length=100, description="种子 URL 列表")
+    seed_urls: list[str] = Field(
+        min_length=1, max_length=10_000, description="种子 URL 列表（批量全量采集场景可上万）"
+    )
     scope: Literal["domain", "host"] = "domain"
     max_depth: int = Field(default=3, ge=0, le=20)
     max_pages: int = Field(default=1000, ge=1, le=1_000_000)
     render_mode: Literal["http", "browser", "auto"] = "auto"
     save_raw: bool = True
     ignore_query_params: list[str] = Field(default_factory=list, max_length=50)
+    json_api_config: JsonApiConfig | None = Field(
+        default=None, description="通用 JSON API 采集配置（声明后走 JsonApiSpider，免写专用代码）"
+    )
 
 
 class TaskCreateResponse(BaseModel):
@@ -80,6 +106,7 @@ class TaskSummary(BaseModel):
     crawled_urls: int
     failed_urls: int
     progress_percent: float
+    last_error: str | None
     created_at: dt.datetime
     started_at: dt.datetime | None
     completed_at: dt.datetime | None
@@ -115,6 +142,18 @@ class TaskDetail(TaskSummary):
     domain_stats: list[DomainStat]
     top_errors: list[ErrorStat]
     fetch_stats: list[FetchMethodStat]
+
+
+class TaskErrorItem(BaseModel):
+    """任务异常事件流水项（crawl_task_error）。"""
+
+    id: int
+    task_id: int | None
+    stage: str
+    error_type: str
+    message: str
+    context: dict
+    created_at: dt.datetime
 
 
 class MessageResponse(BaseModel):
@@ -382,3 +421,169 @@ class SecurityPolicy(BaseModel):
     playwright_max_contexts: int
     playwright_max_pages_per_context: int
     playwright_navigation_timeout_ms: int
+
+
+# ---- 自主调度（M7）----
+
+
+class ScheduleTaskConfig(BaseModel):
+    """调度计划的任务模板（不含任务名，触发时自动命名）。"""
+
+    seed_urls: list[str] = Field(
+        min_length=1, max_length=10_000, description="种子 URL 列表（批量全量采集场景可上万）"
+    )
+    scope: Literal["domain", "host"] = "domain"
+    max_depth: int = Field(default=3, ge=0, le=20)
+    max_pages: int = Field(default=1000, ge=1, le=1_000_000)
+    render_mode: Literal["http", "browser", "auto"] = "auto"
+    save_raw: bool = True
+    ignore_query_params: list[str] = Field(default_factory=list, max_length=50)
+    json_api_config: JsonApiConfig | None = Field(
+        default=None, description="通用 JSON API 采集配置（声明后走 JsonApiSpider，免写专用代码）"
+    )
+
+
+class ScheduleCreateRequest(BaseModel):
+    """新建/更新调度计划请求。"""
+
+    name: str = Field(min_length=1, max_length=200)
+    schedule_type: Literal["interval", "cron"]
+    interval_seconds: int | None = Field(default=None, ge=60, le=31_536_000)
+    cron_expr: str | None = Field(default=None, min_length=1, max_length=100)
+    task_config: ScheduleTaskConfig
+
+
+class ScheduleItem(BaseModel):
+    """调度计划列表/详情项。"""
+
+    id: int
+    name: str
+    schedule_type: str
+    interval_seconds: int | None
+    cron_expr: str | None
+    task_config: dict
+    enabled: bool
+    next_run_at: dt.datetime
+    last_run_at: dt.datetime | None
+    last_task_id: int | None
+    last_task_status: str | None  # 上次触发任务状态（LEFT JOIN 展示）
+    run_count: int
+    created_at: dt.datetime
+
+
+class ScheduleCreateResponse(BaseModel):
+    """创建调度计划响应。"""
+
+    id: int
+    name: str
+    next_run_at: dt.datetime
+    message: str
+
+
+class ScheduleRunItem(BaseModel):
+    """调度执行历史项。"""
+
+    id: int
+    triggered_at: dt.datetime
+    task_id: int | None
+    task_name: str | None
+    task_status: str | None
+    status: str  # triggered / skipped / failed
+    error_message: str | None
+
+
+class ScheduleRunResponse(BaseModel):
+    """立即触发结果。"""
+
+    schedule_id: int
+    status: str
+    task_id: int | None
+    reason: str | None
+    message: str
+
+
+# ---- 志愿填报数据同步 ----
+
+
+class GaokaoSyncConfigUpdate(BaseModel):
+    """定期同步配置更新请求。"""
+
+    enabled: bool = Field(description="是否启用定期同步")
+    interval_hours: int = Field(ge=1, le=24 * 30, description="同步间隔小时数（1~720）")
+
+
+# ---- 志愿填报助手（advisor P0）----
+
+
+class AdvisorDiagnoseRequest(BaseModel):
+    """位次诊断请求（batch_name 缺省时自动选该科类人数最多的批次）。"""
+
+    province_id: int = Field(ge=1)
+    type_id: int = Field(ge=1)
+    level_id: int = Field(ge=1)
+    score: int = Field(ge=0, le=750, description="高考分数")
+    batch_name: str | None = Field(default=None, max_length=100)
+
+
+class AdvisorPlanCreate(BaseModel):
+    """新建志愿方案请求。"""
+
+    name: str = Field(min_length=1, max_length=100)
+    province_id: int | None = Field(default=None, ge=1)
+    province_name: str | None = Field(default=None, max_length=50)
+    type_id: int | None = Field(default=None, ge=1)
+    score: int | None = Field(default=None, ge=0, le=750)
+    rank: int | None = Field(default=None, ge=1)
+
+
+class AdvisorPlanUpdate(BaseModel):
+    """更新志愿方案请求（仅更新非空字段）。"""
+
+    name: str | None = Field(default=None, min_length=1, max_length=100)
+    province_id: int | None = Field(default=None, ge=1)
+    province_name: str | None = Field(default=None, max_length=50)
+    type_id: int | None = Field(default=None, ge=1)
+    score: int | None = Field(default=None, ge=0, le=750)
+    rank: int | None = Field(default=None, ge=1)
+
+
+class AdvisorItemAdd(BaseModel):
+    """加入志愿项（概率/标签/位次为推荐快照，可缺省）。"""
+
+    school_id: int = Field(ge=1)
+    special_group: str | None = Field(default=None, max_length=50)
+    adjust: bool = True
+    probability: int | None = Field(default=None, ge=0, le=100)
+    tag: Literal["冲", "稳", "保"] | None = None
+    min_section: int | None = Field(default=None, ge=1)
+
+
+class AdvisorItemsAddRequest(BaseModel):
+    """批量加入志愿项请求。"""
+
+    items: list[AdvisorItemAdd] = Field(min_length=1, max_length=200)
+
+
+class AdvisorItemUpdate(BaseModel):
+    """更新志愿项请求（move=up/down 上移下移；其余字段直接更新）。"""
+
+    adjust: bool | None = None
+    special_group: str | None = Field(default=None, max_length=50)
+    probability: int | None = Field(default=None, ge=0, le=100)
+    tag: Literal["冲", "稳", "保"] | None = None
+    min_section: int | None = Field(default=None, ge=1)
+    move: Literal["up", "down"] | None = None
+
+
+class AdvisorProfileUpdate(BaseModel):
+    """防雷档案更新请求（仅更新非空字段；单科成绩 0~150）。"""
+
+    color_vision: str | None = Field(default=None, max_length=20)
+    height: str | None = Field(default=None, max_length=20)
+    foreign_language: str | None = Field(default=None, max_length=20)
+    english_score: int | None = Field(default=None, ge=0, le=150)
+    math_score: int | None = Field(default=None, ge=0, le=150)
+    tuition_limit: int | None = Field(default=None, ge=0)
+    subject1: str | None = Field(default=None, max_length=20)
+    subject2: str | None = Field(default=None, max_length=20)
+    subject3: str | None = Field(default=None, max_length=20)

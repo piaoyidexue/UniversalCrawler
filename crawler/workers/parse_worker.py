@@ -14,6 +14,7 @@ import contextlib
 import gzip
 import logging
 import signal
+from urllib.parse import urlsplit
 
 from sqlalchemy import text
 from trafilatura.meta import reset_caches
@@ -23,11 +24,23 @@ from crawler.models.schemas import ParsedPageContent
 from crawler.parser.classifier import classify_page
 from crawler.parser.registry import build_default_registry
 from crawler.storage import minio_client as mc
+from crawler.storage import repositories
 from crawler.storage.postgres import session_factory as default_session_factory
 
 logger = logging.getLogger(__name__)
 
 MAX_ERROR_MESSAGE_LEN = 1000
+
+
+def _strip_nul(value: str | None) -> str | None:
+    """PostgreSQL text/jsonb 不接受 NUL（\x00）字节，写入前剥离。
+
+    部分网页 HTML 正文混入 NUL 字节（如 \u0000 转义残留），直接入库会报
+    "invalid byte sequence for encoding UTF8: 0x00"，此处做全局防护。
+    """
+    if value is None:
+        return None
+    return value.replace("\x00", "")
 
 
 class ParseWorker:
@@ -99,7 +112,8 @@ class ParseWorker:
                 await session.execute(
                     text(
                         """
-                        SELECT final_url, raw_storage_key, compression, encoding
+                        SELECT task_id, final_url, raw_storage_key, compression, encoding,
+                               content_type
                         FROM crawl_page WHERE id = :pid
                         """
                     ),
@@ -115,15 +129,35 @@ class ParseWorker:
                     ),
                     {"id": task_id},
                 )
+                if page is not None:
+                    await repositories.ErrorRepository.record_task_error(
+                        session,
+                        task_id=page.task_id,
+                        stage="parse",
+                        error_type="parse_error",
+                        message="missing raw object",
+                        context={"parse_task_id": task_id, "page_id": page_id},
+                    )
                 await session.commit()
                 return
 
+            owner_task_id = page.task_id
             try:
                 html = await self._fetch_raw_html(
                     page.raw_storage_key, page.compression, page.encoding
                 )
+                content_type = (page.content_type or "").lower()
                 if req_parser_type != "auto":
                     page_type, confidence = req_parser_type, 1.0
+                elif "application/json" in content_type:
+                    # JSON 响应：按来源域名分派解析器，不做 HTML 启发式分类
+                    # - 掌上高考静态数据（static-data.gaokao.cn）-> GkNewsJsonParser
+                    # - 其余 JSON 接口（如 api.eol.cn）-> EolJsonParser
+                    host = (urlsplit(page.final_url).hostname or "").lower()
+                    if host == "static-data.gaokao.cn":
+                        page_type, confidence = "gk_news", 1.0
+                    else:
+                        page_type, confidence = "eol_json", 1.0
                 else:
                     page_type, confidence = classify_page(html, page.final_url)
 
@@ -175,6 +209,15 @@ class ParseWorker:
                         "err": str(exc)[:MAX_ERROR_MESSAGE_LEN],
                     },
                 )
+                # 解析异常写入任务异常流水（与 parse_task 状态同事务，失败回滚）
+                await repositories.ErrorRepository.record_task_error(
+                    session,
+                    task_id=owner_task_id,
+                    stage="parse",
+                    error_type="parse_error",
+                    message=str(exc),
+                    context={"parse_task_id": task_id, "page_id": page_id},
+                )
                 await session.commit()
 
     async def _save_content_and_complete(
@@ -210,13 +253,13 @@ class ParseWorker:
                 "page_id": page_id,
                 "page_type": model.page_type,
                 "confidence": model.confidence,
-                "title": model.title,
-                "description": model.description,
-                "content": model.content,
-                "author": model.author,
+                "title": _strip_nul(model.title),
+                "description": _strip_nul(model.description),
+                "content": _strip_nul(model.content),
+                "author": _strip_nul(model.author),
                 "publish_time": model.publish_time,
                 "language": model.language,
-                "metadata": json.dumps(model.metadata, ensure_ascii=False, default=str),
+                "metadata": _strip_nul(json.dumps(model.metadata, ensure_ascii=False, default=str)),
                 "parser_version": model.parser_version,
             },
         )

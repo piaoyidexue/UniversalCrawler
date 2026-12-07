@@ -36,6 +36,7 @@ class TaskRepository:
         render_mode: str = "auto",
         save_raw: bool = True,
         ignore_query_params: list[str] | None = None,
+        json_api_config: dict | None = None,
     ) -> int:
         """创建任务并写入种子 URL，返回 task_id。"""
         config = {
@@ -43,6 +44,8 @@ class TaskRepository:
             "allowed_domains": allowed_domains,
             "ignore_query_params": ignore_query_params or [],
         }
+        if json_api_config:
+            config["json_api_config"] = json_api_config
         row = (
             await session.execute(
                 text(
@@ -150,6 +153,39 @@ class TaskRepository:
         return result
 
     @staticmethod
+    async def mark_url_failed(
+        session: AsyncSession,
+        *,
+        task_id: int,
+        url: str,
+        normalized_url: str,
+        depth: int,
+        last_error: str,
+    ) -> None:
+        """记录单条 URL 抓取失败：幂等入库后置 failed 状态并写入错误信息。
+
+        失败来源包括 WAF 拦截（403/412）、其他 4xx/5xx 与下载异常（DNS/超时等），
+        确保失败可见、可被 retry 接口重新入队，而不是被 HttpErrorMiddleware 静默忽略。
+        """
+        await TaskRepository._upsert_url(
+            session,
+            task_id=task_id,
+            url=url,
+            normalized_url=normalized_url,
+            depth=depth,
+        )
+        await session.execute(
+            text(
+                """
+                UPDATE crawl_url
+                SET status = 'failed', last_error = :err, completed_at = NOW()
+                WHERE task_id = :tid AND url_hash = :hash
+                """
+            ),
+            {"err": last_error, "tid": task_id, "hash": sha256_text(normalized_url)},
+        )
+
+    @staticmethod
     async def get_task(session: AsyncSession, task_id: int):
         row = (
             await session.execute(
@@ -164,11 +200,13 @@ class TaskRepository:
         task_id: int,
         status: str,
         skip_if: Iterable[str] | None = None,
+        error: str | None = None,
     ) -> None:
         """任务状态流转（pending -> running -> completed/failed）。
 
         `skip_if`：当任务已处于这些状态时跳过更新，防止覆盖
         dispatcher 预置的控制终态（paused/cancelled）。
+        `error`：置 failed 时同步写入 last_error 摘要。
         """
         if status not in TASK_STATUSES:
             raise ValueError(f"invalid task status: {status}")
@@ -177,8 +215,11 @@ class TaskRepository:
             extra = ", started_at = COALESCE(started_at, NOW())"
         elif status in ("completed", "failed", "cancelled"):
             extra = ", completed_at = NOW()"
-        sql = f"UPDATE crawl_task SET task_status = :status{extra} WHERE id = :tid"
         params: dict = {"status": status, "tid": task_id}
+        if status == "failed" and error is not None:
+            extra += ", last_error = :err"
+            params["err"] = error[:500]
+        sql = f"UPDATE crawl_task SET task_status = :status{extra} WHERE id = :tid"
         if skip_if:
             skip_list = list(skip_if)
             if skip_list:
@@ -238,6 +279,7 @@ class PageRepository:
         fetch_duration: int | None,
         discovered_links: list[dict],
         url_status: str = "completed",
+        parse_hint: str | None = None,
     ) -> int:
         """单一事务内写入页面抓取结果与关联数据：
 
@@ -247,6 +289,9 @@ class PageRepository:
         4. 向 `crawl_parse_task` 插入 pending 记录（ON CONFLICT DO NOTHING）。
 
         任一步骤失败，调用方 rollback 即整体回滚。
+
+        `parse_hint`：Spider 声明的解析器类型（如 json_api），直接写入
+        parser_type，离线解析时跳过启发式分类。
         """
         page_row = (
             await session.execute(
@@ -337,19 +382,25 @@ class PageRepository:
                 },
             )
 
-        # 插入解析任务（仅对可解析的 HTML 页面）
+        # 插入解析任务（仅对可解析的 HTML 页面与 JSON 接口响应）
         # parser_version='auto' 表示版本号由解析器自身决定（真实版本写入
         # crawl_page_content）；重解析时由 trigger_reparse 声明显式版本号。
-        if content_type and "text/html" in content_type and not is_truncated:
+        parseable = bool(
+            content_type
+            and ("text/html" in content_type or "application/json" in content_type)
+            and not is_truncated
+        )
+        if parseable:
+            parser_type = parse_hint or "auto"
             await session.execute(
                 text(
                     """
                     INSERT INTO crawl_parse_task (page_id, parser_type, parser_version)
-                    VALUES (:page_id, 'auto', 'auto')
+                    VALUES (:page_id, :parser_type, 'auto')
                     ON CONFLICT (page_id, parser_type, parser_version) DO NOTHING
                     """
                 ),
-                {"page_id": page_id},
+                {"page_id": page_id, "parser_type": parser_type},
             )
         return page_id
 
@@ -358,3 +409,44 @@ def _extract_domain(url: str) -> str:
     from urllib.parse import urlsplit
 
     return (urlsplit(url).hostname or "").lower()
+
+
+class ErrorRepository:
+    """任务异常事件流水仓储（crawl_task_error）。"""
+
+    MAX_MESSAGE_LEN = 500
+
+    @staticmethod
+    async def record_task_error(
+        session: AsyncSession,
+        *,
+        task_id: int | None,
+        stage: str,
+        error_type: str,
+        message: str,
+        context: dict | None = None,
+    ) -> int:
+        """写入一条任务异常事件（dispatch/crawl/parse/schedule 等阶段）。
+
+        与调用方共享事务：调用方负责 commit；异常时调用方回滚。
+        context 序列化为 JSONB，供排查时定位 url/page_id/exit_code 等。
+        """
+        row = (
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO crawl_task_error (task_id, stage, error_type, message, context)
+                    VALUES (:task_id, :stage, :error_type, :message, CAST(:context AS jsonb))
+                    RETURNING id
+                    """
+                ),
+                {
+                    "task_id": task_id,
+                    "stage": stage,
+                    "error_type": error_type,
+                    "message": (message or "unknown error")[: ErrorRepository.MAX_MESSAGE_LEN],
+                    "context": json.dumps(context or {}, ensure_ascii=False, default=str),
+                },
+            )
+        ).fetchone()
+        return int(row.id)

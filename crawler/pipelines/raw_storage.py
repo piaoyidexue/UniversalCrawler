@@ -65,6 +65,9 @@ class RawStoragePipeline:
         self._known_hashes.add(content_hash)
 
     async def process_item(self, item):
+        # 失败 Item（含 last_error、无 body）不入 CAS，直接透传由 PostgresStoragePipeline 落库
+        if "last_error" in item:
+            return item
         body: bytes = item["body"]
         content_hash = hashlib.sha256(body).hexdigest()
         object_name = build_cas_key(content_hash)

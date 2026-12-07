@@ -189,3 +189,93 @@ async def test_invalid_status_filter(client: AsyncClient, auth_headers: dict) ->
     """非法状态过滤参数 422。"""
     resp = await client.get("/api/v1/tasks", headers=auth_headers, params={"status": "exploded"})
     assert resp.status_code == 422
+
+
+async def test_create_task_with_json_api_config(client: AsyncClient, auth_headers: dict) -> None:
+    """创建任务时声明 json_api_config：写入 task config，详情可回读。
+
+    种子域名用 example.com（IANA 保留域，DNS 真实解析到公网 IP 可通过 SSRF 校验）；
+    api.example.com 无 DNS 记录会被 SSRF 拦截。
+    """
+    resp = await client.post(
+        "/api/v1/tasks",
+        headers=auth_headers,
+        json={
+            "task_name": "it_json_api_config",
+            "seed_urls": ["https://example.com/list.json"],
+            "max_depth": 2,
+            "max_pages": 100,
+            "json_api_config": {
+                "pagination": "page_param",
+                "page_param": "page",
+                "page_size_param": "size",
+                "page_size": 20,
+                "list_path": "data.item",
+                "total_path": "data.numFound",
+                "detail_url_template": "https://example.com/detail/{id}.json",
+                "ok_code": "0000",
+            },
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    task_id = resp.json()["id"]
+
+    resp = await client.get(f"/api/v1/tasks/{task_id}", headers=auth_headers)
+    assert resp.status_code == 200
+    cfg = resp.json()["config"]["json_api_config"]
+    assert cfg["list_path"] == "data.item"
+    assert cfg["detail_url_template"] == "https://example.com/detail/{id}.json"
+
+
+async def test_create_task_json_api_template_cross_domain_rejected(
+    client: AsyncClient, auth_headers: dict
+) -> None:
+    """detail_url_template 域名不属于种子域名时 422（防跨域 SSRF 扩散）。
+
+    模板域名只做字符串比对不做 DNS 解析，因此可用无 DNS 记录的域名验证。
+    """
+    resp = await client.post(
+        "/api/v1/tasks",
+        headers=auth_headers,
+        json={
+            "task_name": "it_json_api_bad_template",
+            "seed_urls": ["https://example.com/list.json"],
+            "max_depth": 2,
+            "max_pages": 100,
+            "json_api_config": {
+                "pagination": "none",
+                "list_path": "data",
+                "detail_url_template": "https://evil.example.org/detail/{id}.json",
+            },
+        },
+    )
+    assert resp.status_code == 422
+    assert "detail_url_template" in resp.text
+
+
+async def test_create_task_json_api_optional_fields_defaults(
+    client: AsyncClient, auth_headers: dict
+) -> None:
+    """仅声明最小 json_api_config：可选字段走后端默认值（total_path 等为 null）。"""
+    resp = await client.post(
+        "/api/v1/tasks",
+        headers=auth_headers,
+        json={
+            "task_name": "it_json_api_minimal",
+            "seed_urls": ["https://example.com/list.json"],
+            "max_depth": 1,
+            "max_pages": 10,
+            "json_api_config": {"list_path": "data.rows"},
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    task_id = resp.json()["id"]
+
+    resp = await client.get(f"/api/v1/tasks/{task_id}", headers=auth_headers)
+    cfg = resp.json()["config"]["json_api_config"]
+    assert cfg["list_path"] == "data.rows"
+    assert cfg["pagination"] == "none"
+    assert cfg["ok_code"] == "0000"
+    # model_dump(exclude_none=True)：未声明的可选字段不入库（读取为 None）
+    assert cfg.get("total_path") is None
+    assert cfg.get("detail_url_template") is None

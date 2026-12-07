@@ -26,7 +26,9 @@ from pathlib import Path
 from sqlalchemy import text
 
 from crawler.core.config import settings
+from crawler.storage import repositories
 from crawler.storage.postgres import session_factory
+from crawler.workers import schedule_engine
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +47,10 @@ TERMINATE_GRACE_SECONDS = 10.0
 CONTROL_SIGNALS = {"pause", "cancel"}
 # 信号 -> 预置终态
 _SIGNAL_FINAL_STATUS = {"pause": "paused", "cancel": "cancelled"}
+
+# 异常摘要文案（同时写入 crawl_task.last_error 与 crawl_task_error 流水）
+_LAUNCH_FAILURE_MSG = "failed to spawn worker subprocess"
+_ZOMBIE_MSG = "dispatcher recovered zombie task (heartbeat timeout)"
 
 
 @dataclass
@@ -101,10 +107,16 @@ class CrawlDispatcher:
 
     async def _tick(self) -> None:
         await self._dispatch_pending()
+        # M7 自主调度：检查到期调度计划并创建任务（领取即推进 next_run_at，幂等）
+        await self._dispatch_schedules()
         now = time.monotonic()
         if now - self._last_control_poll >= CONTROL_POLL_INTERVAL:
             await self._inspect_workers(now)
             self._last_control_poll = now
+
+    async def _dispatch_schedules(self) -> None:
+        """到期调度计划自主触发（间隔/cron），异常由引擎内部降级记录。"""
+        await schedule_engine.dispatch_due_schedules()
 
     async def _dispatch_pending(self) -> None:
         """领取 pending 任务并拉起子进程（最多补足到 max_workers）。"""
@@ -192,18 +204,25 @@ class CrawlDispatcher:
         logger.info("task %s spawned (pid=%s)", task_id, proc.pid)
 
     async def _mark_launch_failure(self, task_id: int) -> None:
-        """子进程拉起失败：任务置 failed，避免 pending 死循环重试。"""
+        """子进程拉起失败：任务置 failed 并记录异常，避免 pending 死循环重试。"""
         try:
             async with session_factory() as session:
                 await session.execute(
                     text(
                         """
                         UPDATE crawl_task
-                        SET task_status = 'failed', completed_at = NOW()
+                        SET task_status = 'failed', completed_at = NOW(), last_error = :err
                         WHERE id = :tid AND task_status = 'running'
                         """
                     ),
-                    {"tid": task_id},
+                    {"tid": task_id, "err": _LAUNCH_FAILURE_MSG},
+                )
+                await repositories.ErrorRepository.record_task_error(
+                    session,
+                    task_id=task_id,
+                    stage="dispatcher",
+                    error_type="launch_failure",
+                    message=_LAUNCH_FAILURE_MSG,
                 )
                 await session.commit()
         except Exception:
@@ -218,10 +237,11 @@ class CrawlDispatcher:
             if w.proc.returncode is not None:
                 await self._reap(task_id, w)
                 continue
-            # SIGTERM 宽限期：超时未退出则 SIGKILL
+            # SIGTERM 宽限期：超时未退出则 SIGKILL（记录流水供排查数据不完整原因）
             if w.terminate_at is not None:
                 if now - w.terminate_at > TERMINATE_GRACE_SECONDS:
                     logger.warning("task %s did not exit after SIGTERM, sending SIGKILL", task_id)
+                    await self._record_force_kill(task_id)
                     w.proc.kill()
                 continue
             signal_name = await self._consume_signal(task_id)
@@ -242,6 +262,24 @@ class CrawlDispatcher:
             if now - w.last_heartbeat >= HEARTBEAT_INTERVAL:
                 await self._refresh_heartbeat(task_id)
                 w.last_heartbeat = now
+
+    async def _record_force_kill(self, task_id: int) -> None:
+        """宽限期超时强杀：写异常流水（JOBDIR 可能未保存，供排查数据缺口）。"""
+        try:
+            async with session_factory() as session:
+                await repositories.ErrorRepository.record_task_error(
+                    session,
+                    task_id=task_id,
+                    stage="dispatcher",
+                    error_type="force_killed",
+                    message=(
+                        "worker did not exit after SIGTERM within "
+                        f"{TERMINATE_GRACE_SECONDS:.0f}s, killed with SIGKILL"
+                    ),
+                )
+                await session.commit()
+        except Exception:
+            logger.exception("failed to record force kill for task %s", task_id)
 
     async def _reap(self, task_id: int, w: _Worker) -> None:
         """子进程已退出：回收槽位并兜底定终态。"""
@@ -264,15 +302,27 @@ class CrawlDispatcher:
                 elif current == "running":
                     # extension 未落终态（进程被强杀等）：按退出码兜底
                     final = "completed" if rc == 0 else "failed"
+                    error = None
+                    if final == "failed":
+                        error = f"worker exited with code {rc}"
+                        await repositories.ErrorRepository.record_task_error(
+                            session,
+                            task_id=task_id,
+                            stage="dispatcher",
+                            error_type="worker_crash",
+                            message=error,
+                            context={"exit_code": rc},
+                        )
                     await session.execute(
                         text(
                             """
                             UPDATE crawl_task
-                            SET task_status = :final, completed_at = NOW(), worker_pid = NULL
+                            SET task_status = :final, completed_at = NOW(),
+                                worker_pid = NULL, last_error = COALESCE(last_error, :err)
                             WHERE id = :tid
                             """
                         ),
-                        {"final": final, "tid": task_id},
+                        {"final": final, "tid": task_id, "err": error},
                     )
                 await session.commit()
         except Exception:
@@ -344,18 +394,33 @@ class CrawlDispatcher:
                     text(
                         """
                         UPDATE crawl_task
-                        SET task_status = 'failed', completed_at = NOW(), worker_pid = NULL
+                        SET task_status = 'failed', completed_at = NOW(), worker_pid = NULL,
+                            last_error = :err
                         WHERE task_status = 'running'
                           AND deleted_at IS NULL
                           AND (heartbeat_at IS NULL
                                OR heartbeat_at < NOW() - make_interval(secs => :timeout))
+                        RETURNING id
                         """
                     ),
-                    {"timeout": settings.dispatcher_heartbeat_timeout},
+                    {
+                        "timeout": settings.dispatcher_heartbeat_timeout,
+                        "err": _ZOMBIE_MSG,
+                    },
                 )
+                zombie_ids = [int(r.id) for r in result.fetchall()]
+                for tid in zombie_ids:
+                    await repositories.ErrorRepository.record_task_error(
+                        session,
+                        task_id=tid,
+                        stage="dispatcher",
+                        error_type="zombie_recovered",
+                        message=_ZOMBIE_MSG,
+                        context={"heartbeat_timeout_secs": settings.dispatcher_heartbeat_timeout},
+                    )
                 await session.commit()
-                if result.rowcount:
-                    logger.warning("recovered %s zombie running task(s)", result.rowcount)
+                if zombie_ids:
+                    logger.warning("recovered %s zombie running task(s)", len(zombie_ids))
         except Exception:
             logger.exception("failed to recover zombie tasks")
 

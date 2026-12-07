@@ -8,7 +8,7 @@ import datetime as dt
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 # 允许的页面类型
-PAGE_TYPES = {"article", "product", "list", "generic", "unknown"}
+PAGE_TYPES = {"article", "product", "list", "generic", "unknown", "eol_json", "gk_news", "json_api"}
 
 
 class ParsedPageContent(BaseModel):

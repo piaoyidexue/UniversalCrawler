@@ -57,6 +57,21 @@ def require_infra() -> None:
         pytest.skip("integration infra unavailable: " + "; ".join(problems))
 
 
+@pytest.fixture(scope="session", autouse=True)
+async def _dispose_global_engine():
+    """清空全局引擎连接池，避免跨事件循环连接复用。
+
+    e2e 用例用 asyncio.run（独立临时事件循环）执行默认工厂的 DB 操作，连接归还全局池
+    后绑定其临时循环；本阶段（session 循环）再 checkout 时 pool_pre_ping 会报
+    "Future attached to a different loop"。dispose 关闭池中全部连接（同步 close 不涉
+    循环切换），后续请求在测试循环内新建连接。
+    """
+    from crawler.storage.postgres import engine as global_engine
+
+    await global_engine.dispose()
+    yield
+
+
 @pytest.fixture
 def minio_client():
     return mc.build_minio_client()

@@ -239,7 +239,9 @@ async def system_workers(session: DbSession) -> WorkerStatus:
     ).fetchone()
     running_tasks = int(crawl_row.running_tasks)
     fresh_heartbeat = int(crawl_row.fresh)
-    dispatcher_alive = fresh_heartbeat > 0
+    # 无运行任务时心跳无处写入（dispatcher 仅在 running 任务上刷心跳），
+    # 视为“空闲”而非离线；仅当存在 running 任务且全部心跳过期时才判定离线。
+    dispatcher_alive = fresh_heartbeat > 0 or running_tasks == 0
     crawl_zombies = running_tasks - fresh_heartbeat
 
     # 2. 解析队列状态

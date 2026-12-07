@@ -29,13 +29,19 @@ class ParserRegistry:
 
 
 def build_default_registry() -> ParserRegistry:
-    """构建默认注册表：article / product / generic(兜底 unknown)。"""
+    """构建默认注册表：article / product / eol_json / gk_news / json_api / generic（unknown）。"""
     from crawler.parser.article_parser import ArticleParser
+    from crawler.parser.eol_json_parser import EolJsonParser
     from crawler.parser.generic_parser import GenericParser
+    from crawler.parser.gk_news_json_parser import GkNewsJsonParser
+    from crawler.parser.json_api_parser import JsonApiParser
     from crawler.parser.product_parser import ProductParser
 
     registry = ParserRegistry()
     registry.register("article", ArticleParser())
     registry.register("product", ProductParser())
+    registry.register("eol_json", EolJsonParser())
+    registry.register("gk_news", GkNewsJsonParser())
+    registry.register("json_api", JsonApiParser())
     registry.register("unknown", GenericParser())
     return registry

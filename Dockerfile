@@ -14,6 +14,7 @@ FROM python:3.12-slim AS builder
 
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
+    UV_HTTP_TIMEOUT=300 \
     PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
     UV_DEFAULT_INDEX=https://repo.huaweicloud.com/repository/pypi/simple/ \
     PLAYWRIGHT_DOWNLOAD_HOST=https://npmmirror.com/mirrors/playwright

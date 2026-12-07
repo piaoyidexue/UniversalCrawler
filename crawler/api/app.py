@@ -7,6 +7,7 @@
 启动：`uv run uvicorn crawler.api.app:app --host 0.0.0.0 --port 8000`
 """
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 
@@ -15,23 +16,42 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from crawler.advisor.plans import PlanNotFoundError, PlanValidationError
 from crawler.api.auth import router as auth_router
+from crawler.api.routers.advisor import router as advisor_router
+from crawler.api.routers.advisor import share_router as advisor_share_router
 from crawler.api.routers.contents import router as contents_router
+from crawler.api.routers.gaokao import router as gaokao_router
 from crawler.api.routers.pages import router as pages_router
+from crawler.api.routers.schedules import router as schedules_router
 from crawler.api.routers.system import router as system_router
 from crawler.api.routers.tasks import router as tasks_router
 from crawler.api.schemas import ErrorResponse
 from crawler.core.config import settings
+from crawler.gaokao.service import TICK_INTERVAL_SECONDS
+from crawler.gaokao.service import service as gaokao_service
 from crawler.storage.postgres import engine
 
 logger = logging.getLogger(__name__)
+
+
+async def _gaokao_sync_loop() -> None:
+    """定期同步 daemon：按配置间隔自动刷新志愿填报业务表。"""
+    while True:
+        await asyncio.sleep(TICK_INTERVAL_SECONDS)
+        try:
+            await gaokao_service.tick_schedule()
+        except Exception:
+            logger.exception("gaokao periodic sync tick failed")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """应用生命周期：复用全局连接池，关闭时优雅释放（杜绝连接泄漏）。"""
     logger.info("api starting (pg=%s)", settings.pg_dsn)
+    sync_task = asyncio.create_task(_gaokao_sync_loop())
     yield
+    sync_task.cancel()
     await engine.dispose()
     logger.info("api stopped, engine disposed")
 
@@ -57,6 +77,10 @@ app.include_router(tasks_router)
 app.include_router(pages_router)
 app.include_router(contents_router)
 app.include_router(system_router)
+app.include_router(schedules_router)
+app.include_router(gaokao_router)
+app.include_router(advisor_share_router)  # 公开分享（不鉴权）
+app.include_router(advisor_router)
 
 
 @app.exception_handler(HTTPException)
@@ -82,6 +106,24 @@ async def validation_exception_handler(
             message="request validation failed",
             detail=exc.errors(),
         ).model_dump(),
+    )
+
+
+@app.exception_handler(PlanNotFoundError)
+async def plan_not_found_handler(request: Request, exc: PlanNotFoundError) -> JSONResponse:
+    """方案/志愿项不存在：404。"""
+    return JSONResponse(
+        status_code=404,
+        content=ErrorResponse(code="NOT_FOUND", message=str(exc)).model_dump(),
+    )
+
+
+@app.exception_handler(PlanValidationError)
+async def plan_validation_handler(request: Request, exc: PlanValidationError) -> JSONResponse:
+    """方案/志愿项参数不合法：400。"""
+    return JSONResponse(
+        status_code=400,
+        content=ErrorResponse(code="BAD_REQUEST", message=str(exc)).model_dump(),
     )
 
 

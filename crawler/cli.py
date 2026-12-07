@@ -25,10 +25,39 @@ from sqlalchemy.pool import NullPool
 from crawler.core.config import settings
 from crawler.core.ssrf_guard import is_safe_url_sync
 from crawler.core.url_normalizer import normalize_url
+from crawler.spiders.eol_api_spider import EolApiSpider
 from crawler.spiders.general_spider import GeneralSpider
+from crawler.spiders.gk_news_spider import GkNewsSpider
+from crawler.spiders.json_api_spider import JsonApiSpider
 from crawler.storage import repositories
 
 RENDER_MODES = {"http", "browser", "auto"}
+
+# JSON API 采集域名（EOL 中国教育在线）：种子全为该域名时使用 EolApiSpider 自动分页
+EOL_API_DOMAINS = {"api.eol.cn"}
+# 掌上高考静态数据域名（招生快讯 JSON）：种子全为该域名时使用 GkNewsSpider
+GK_STATIC_DOMAINS = {"static-data.gaokao.cn"}
+
+
+def _select_spider_class(seed_urls: list[str], json_api_config: dict | None = None):
+    """按种子域名与任务配置选择 Spider：
+
+    - 任务声明了 json_api_config（通用 JSON API 模式）-> JsonApiSpider（配置驱动）；
+    - 全为 api.eol.cn（EOL JSON 接口）-> EolApiSpider（自动翻页）；
+    - 全为 static-data.gaokao.cn（掌上高考快讯 JSON）-> GkNewsSpider（列表扩散详情）；
+    - 否则 -> GeneralSpider（HTML 页面）。
+
+    混合种子（JSON 接口 + HTML 页面）建议拆分为两个任务，保证采集语义清晰。
+    """
+    if json_api_config:
+        return JsonApiSpider
+    hosts = {urlsplit(u).hostname or "" for u in seed_urls}
+    if hosts and hosts <= EOL_API_DOMAINS:
+        return EolApiSpider
+    if hosts and hosts <= GK_STATIC_DOMAINS:
+        return GkNewsSpider
+    return GeneralSpider
+
 
 # JOBDIR/日志目录错定项目根：无论进程 CWD 在哪，断点续爬与日志流路径一致
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -53,7 +82,9 @@ def _validate_seeds(seed_urls: list[str]) -> None:
             raise SystemExit(f"seed url blocked by SSRF guard: {url}")
 
 
-async def _create_task(args, seed_urls: list[str], allowed_domains: list[str]) -> int:
+async def _create_task(
+    args, seed_urls: list[str], allowed_domains: list[str], json_api_config: dict | None
+) -> int:
     # 必须使用 NullPool 独立引擎：建任务运行在 asyncio.run 的临时事件循环中，
     # 若使用全局池化 engine，循环结束后残留连接会绑定到已关闭的 loop，
     # 污染后续 CrawlerProcess 的 Reactor 事件循环（Event loop is closed）。
@@ -70,18 +101,33 @@ async def _create_task(args, seed_urls: list[str], allowed_domains: list[str]) -
                 max_depth=args.max_depth,
                 max_pages=args.max_pages,
                 render_mode=args.render_mode,
+                json_api_config=json_api_config,
             )
     finally:
         await engine.dispose()
+
+
+def _parse_json_api_config(raw: str | None) -> dict | None:
+    """解析 --json-api-config JSON 字符串（校验为 dict，字段合法性由 Spider 兜底）。"""
+    if not raw:
+        return None
+    try:
+        cfg = json.loads(raw)
+    except ValueError as exc:
+        raise SystemExit(f"--json-api-config 非法 JSON: {exc}") from exc
+    if not isinstance(cfg, dict):
+        raise SystemExit("--json-api-config 必须是 JSON 对象")
+    return cfg
 
 
 def cmd_crawl(args) -> None:
     seed_urls = [normalize_url(u) for u in args.seeds.split(",")]
     allowed_domains = _extract_allowed_domains(seed_urls)
     _validate_seeds(seed_urls)
+    json_api_config = _parse_json_api_config(args.json_api_config)
 
     # 建任务记录（需在 Reactor 启动前完成异步 DB 操作）
-    task_id = asyncio.run(_create_task(args, seed_urls, allowed_domains))
+    task_id = asyncio.run(_create_task(args, seed_urls, allowed_domains, json_api_config))
     jobdir = str(PROJECT_ROOT / "data" / "jobs" / f"task_{task_id}")
     print(f"task {task_id} created, jobdir={jobdir}")
 
@@ -93,13 +139,15 @@ def cmd_crawl(args) -> None:
 
     process = CrawlerProcess(settings=scrapy_settings)
     # 直接传 Spider 类：传全路径字符串会被 spider_loader 当作 spider 名查找而报 KeyError
+    spider_cls = _select_spider_class(seed_urls, json_api_config)
     process.crawl(
-        GeneralSpider,
+        spider_cls,
         task_id=task_id,
         seed_urls=seed_urls,
         allowed_domains=allowed_domains,
         max_depth=args.max_depth,
         render_mode=args.render_mode,
+        json_api_config=json_api_config,
     )
     process.start()  # 阻塞直至爬取结束（支持 Ctrl+C 优雅退出）
 
@@ -158,21 +206,24 @@ def cmd_run(args) -> None:
 
     process = CrawlerProcess(settings=scrapy_settings)
     # 直接传 Spider 类：传全路径字符串会被 spider_loader 当作 spider 名查找而报 KeyError
+    json_api_config = config.get("json_api_config")
+    spider_cls = _select_spider_class(seed_urls, json_api_config)
     process.crawl(
-        GeneralSpider,
+        spider_cls,
         task_id=args.task_id,
         seed_urls=seed_urls,
         allowed_domains=allowed_domains,
         max_depth=task["max_depth"],
         render_mode=task["render_mode"],
         retry_urls=retry_urls,
+        json_api_config=json_api_config,
     )
     process.start()  # 阻塞直至爬取结束（SIGTERM 触发 Scrapy 优雅关闭并保存 JOBDIR）
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="universalcrawler", description="UniversalCrawler 采集任务入口"
+        prog="universal crawler", description="UniversalCrawler 采集任务入口"
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -187,9 +238,16 @@ def build_parser() -> argparse.ArgumentParser:
     crawl.add_argument(
         "--render-mode", default="auto", choices=sorted(RENDER_MODES), help="渲染模式"
     )
+    crawl.add_argument(
+        "--json-api-config",
+        default=None,
+        help=(
+            "通用 JSON API 采集配置（JSON 字符串，声明后走 JsonApiSpider），"
+            '如 \'{"pagination":"none","list_path":"data.list"}\''
+        ),
+    )
     crawl.add_argument("--log-level", default="INFO", help="日志级别")
     crawl.set_defaults(func=cmd_crawl)
-
     run = sub.add_parser("run", help="按 task_id 读取任务配置并启动采集（dispatcher 拉起）")
     run.add_argument("--task-id", type=int, required=True, help="任务 ID")
     run.add_argument("--log-level", default="INFO", help="日志级别")

@@ -211,7 +211,12 @@ async def test_worker_end_to_end_and_multiversion_rerun(
 async def test_concurrent_workers_no_duplicate_claim(
     minio_client, cleanup_keys, pg_session, nullpool_factory
 ):
-    """两个 ParseWorker 并发消费 200 条任务：无重复领取、全部 completed、内容不重复。"""
+    """两个 ParseWorker 并发消费 200 条任务：无重复领取、全部 completed、内容不重复。
+
+    注意：测试环境与容器常驻 parse_worker 共享同一数据库，容器 worker 同样是合法
+    消费者（SKIP LOCKED 抢占）。本地两个 worker 的合计消费量不得超出任务总数，
+    最终状态断言轮询等待全部任务收敛（由任意 worker 完成）。
+    """
     n_pages = 200
     body = ARTICLE_HTML.encode("utf-8")
     await _put_raw_object(minio_client, cleanup_keys, body)
@@ -247,18 +252,25 @@ async def test_concurrent_workers_no_duplicate_claim(
     total_a, total_b = await asyncio.gather(
         consume_until_empty(worker_a), consume_until_empty(worker_b)
     )
-    assert total_a + total_b == n_pages, "两个 Worker 合计必须恰好消费全部任务"
+    assert total_a + total_b <= n_pages, "本地 Worker 合计不得超出任务总数（无重复领取）"
+    assert total_a > 0 and total_b > 0, "两个本地 Worker 必须都实际消费到任务"
 
-    unfinished = (
-        await pg_session.execute(
-            text(
-                "SELECT count(*) FROM crawl_parse_task t "
-                "JOIN crawl_page p ON p.id = t.page_id "
-                "WHERE p.task_id = :tid AND t.status != 'completed'"
-            ),
-            {"tid": task_id},
-        )
-    ).scalar()
+    # 最终一致性：等待全部任务收敛（容器常驻 worker 可能抢走剩余任务）
+    unfinished = n_pages
+    for _ in range(60):
+        unfinished = (
+            await pg_session.execute(
+                text(
+                    "SELECT count(*) FROM crawl_parse_task t "
+                    "JOIN crawl_page p ON p.id = t.page_id "
+                    "WHERE p.task_id = :tid AND t.status != 'completed'"
+                ),
+                {"tid": task_id},
+            )
+        ).scalar()
+        if unfinished == 0:
+            break
+        await asyncio.sleep(0.5)
     content_count = (
         await pg_session.execute(
             text(
@@ -271,3 +283,106 @@ async def test_concurrent_workers_no_duplicate_claim(
     ).scalar()
     assert unfinished == 0, "所有解析任务必须完成，无滞留"
     assert content_count == n_pages, "每个页面恰好产出 1 条结构化内容，无重复领取"
+
+
+async def test_parse_failure_records_task_error(
+    minio_client, cleanup_keys, pg_session, nullpool_factory
+):
+    """解析异常写入 crawl_task_error 流水：缺失原始对象与 MinIO 读取失败两种场景。"""
+    task_id = await TaskRepository.create_task(
+        pg_session,
+        task_name="it_parse_failure",
+        seed_urls=["http://worker.test/parsefail"],
+        allowed_domains=["worker.test"],
+    )
+
+    # ---- 场景 1：raw_storage_key 缺失（页面未保存原始内容）----
+    url_id = (
+        await pg_session.execute(
+            text("SELECT id FROM crawl_url WHERE task_id = :tid LIMIT 1"),
+            {"tid": task_id},
+        )
+    ).scalar_one()
+    page_row = (
+        await pg_session.execute(
+            text(
+                """
+                INSERT INTO crawl_page (
+                    task_id, url_id, final_url, status_code, content_type,
+                    encoding, content_length, content_hash, compression,
+                    raw_storage_key, is_truncated, response_headers, fetch_method
+                ) VALUES (
+                    :task_id, :url_id, 'http://worker.test/parsefail', 200,
+                    'text/html; charset=utf-8', 'utf-8', 0, 'h', 'gzip',
+                    NULL, false, '{}', 'scrapy_http'
+                )
+                RETURNING id
+                """
+            ),
+            {"task_id": task_id, "url_id": url_id},
+        )
+    ).fetchone()
+    page_id = int(page_row.id)
+    await pg_session.execute(
+        text(
+            "INSERT INTO crawl_parse_task (page_id, parser_type, parser_version) "
+            "VALUES (:pid, 'auto', 'v1')"
+        ),
+        {"pid": page_id},
+    )
+
+    # ---- 场景 2：raw_storage_key 存在但 MinIO 无对象（读取异常）----
+    body = ARTICLE_HTML.encode("utf-8")
+    page_id_2 = await _seed_page(
+        pg_session, task_id=task_id, url="http://worker.test/parsefail2", body=body
+    )
+    await pg_session.execute(
+        text(
+            "INSERT INTO crawl_parse_task (page_id, parser_type, parser_version) "
+            "VALUES (:pid, 'auto', 'v1')"
+        ),
+        {"pid": page_id_2},
+    )
+    await pg_session.commit()
+    # 不写入 MinIO 对象，_fetch_raw_html 将抛 S3Error
+
+    worker = ParseWorker(session_factory=nullpool_factory)
+    processed = await worker.process_batch()
+    assert processed == 2
+
+    error_rows = (
+        await pg_session.execute(
+            text(
+                """
+                SELECT stage, error_type, message, context
+                FROM crawl_task_error
+                WHERE task_id = :tid
+                ORDER BY id
+                """
+            ),
+            {"tid": task_id},
+        )
+    ).fetchall()
+    assert len(error_rows) == 2, "两种解析异常各写一条流水"
+    assert all(r.stage == "parse" and r.error_type == "parse_error" for r in error_rows)
+    assert error_rows[0].message == "missing raw object"
+    assert "NoSuchKey" in error_rows[1].message or "object" in error_rows[1].message.lower()
+    assert all("page_id" in r.context and "parse_task_id" in r.context for r in error_rows)
+
+    # 解析任务状态：missing raw 直接 failed；MinIO 异常首次 retry
+    statuses = (
+        (
+            await pg_session.execute(
+                text(
+                    """
+                SELECT status FROM crawl_parse_task
+                WHERE page_id IN (:p1, :p2)
+                """
+                ),
+                {"p1": page_id, "p2": page_id_2},
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert set(statuses) == {"failed", "retry"}
