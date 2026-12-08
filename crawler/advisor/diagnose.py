@@ -63,7 +63,11 @@ async def _latest_year(
 async def _pick_batch(
     conn: AsyncConnection, province_id: int, type_id: int, level_id: int, year: int
 ) -> str | None:
-    """未指定批次时优先本科批（P0 聚焦本科志愿），否则取累计人数最大的批次。"""
+    """未指定批次时优先本科批（P0 聚焦本科志愿），否则取累计人数最大的批次。
+
+    新高考省本科批次命名不含“本科”（如山东“普通类一段”），同时要避开
+    专科段（普通类二段）——用“本科/一段”优先、其余按人数兜底。
+    """
     row = (
         await conn.execute(
             text(
@@ -71,7 +75,9 @@ async def _pick_batch(
                 "WHERE province_id = :p AND year = :y AND type_id = :t AND level_id = :l "
                 "AND total IS NOT NULL AND total <= :max_total "
                 "GROUP BY batch_name "
-                "ORDER BY (COALESCE(batch_name, '') LIKE '%本科%') DESC, MAX(total) DESC "
+                "ORDER BY (COALESCE(batch_name, '') LIKE '%本科%' "
+                "          OR COALESCE(batch_name, '') LIKE '%一段%') DESC, "
+                "MAX(total) DESC "
                 "LIMIT 1"
             ),
             {"p": province_id, "y": year, "t": type_id, "l": level_id, "max_total": _MAX_TOTAL},
@@ -187,7 +193,10 @@ async def _fill_benchmarks(conn: AsyncConnection, result: dict, type_id: int, ra
         "LEFT JOIN gaokao_college c ON c.school_id = p.school_id "
         "WHERE p.local_province_name = :prov AND p.year = ("
         "  SELECT MAX(year) FROM gaokao_score_province WHERE local_province_name = :prov"
-        ") AND p.local_batch_name LIKE '%本科%' AND p.min_section IS NOT NULL "
+        ") AND (p.local_batch_name IS NULL OR "
+        "     (p.local_batch_name NOT LIKE '%专科%' "
+        "      AND p.local_batch_name NOT LIKE '%二段%')) "
+        "AND p.min_section IS NOT NULL "
         "AND p.min_section > 0"
     )
     params: dict = {"prov": province_name}

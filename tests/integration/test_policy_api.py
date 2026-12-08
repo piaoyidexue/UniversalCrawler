@@ -377,10 +377,7 @@ class TestSimulatePlan:
         )
         await plan_service.add_items(
             plan["id"],
-            [
-                {"school_id": it["school_id"], "min_section": it["min_section"]}
-                for it in valid[:3]
-            ],
+            [{"school_id": it["school_id"], "min_section": it["min_section"]} for it in valid[:3]],
         )
         result = await plan_service.simulate_plan(plan["id"])
         assert result["reference"] is True, "参考口径必须显式标注"

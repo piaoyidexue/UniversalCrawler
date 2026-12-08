@@ -316,6 +316,18 @@ def check_major_subjects(major_rows: list, user_subjects: set[str] | None) -> li
     return mismatches
 
 
+def major_matches_intent(spname: str | None, major_names: list[str] | None) -> bool:
+    """招生专业名是否命中意向专业（双向包含 + "XX类"前缀），供专业筛选复用。"""
+    if not spname or not major_names:
+        return False
+    for name in major_names:
+        if name in spname or spname in name:
+            return True
+        if name.endswith("类") and name[:-1] in spname:
+            return True
+    return False
+
+
 # ---- 四、投档模拟（参考口径，非官方投档系统复刻）----
 
 

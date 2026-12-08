@@ -552,6 +552,9 @@ class AdvisorItemAdd(BaseModel):
 
     school_id: int = Field(ge=1)
     special_group: str | None = Field(default=None, max_length=50)
+    major_names: list[str] | None = Field(
+        default=None, max_length=50, description="意向专业名列表（JSONB 字符串数组）"
+    )
     adjust: bool = True
     probability: int | None = Field(default=None, ge=0, le=100)
     tag: Literal["冲", "稳", "保"] | None = None
@@ -569,6 +572,9 @@ class AdvisorItemUpdate(BaseModel):
 
     adjust: bool | None = None
     special_group: str | None = Field(default=None, max_length=50)
+    major_names: list[str] | None = Field(
+        default=None, max_length=50, description="意向专业名列表（传空列表清空）"
+    )
     probability: int | None = Field(default=None, ge=0, le=100)
     tag: Literal["冲", "稳", "保"] | None = None
     min_section: int | None = Field(default=None, ge=1)

@@ -69,9 +69,7 @@ def build_seeds(province_data: dict, province_filter: str | None = None) -> list
 async def main() -> int:
     parser = argparse.ArgumentParser(description="掌上高考一分一段表种子生成")
     parser.add_argument("--province", default=None, help="省份 ID（缺省全量 623 个组合）")
-    parser.add_argument(
-        "--out", default=None, help="输出 JSON 文件路径（缺省仅打印到 stdout）"
-    )
+    parser.add_argument("--out", default=None, help="输出 JSON 文件路径（缺省仅打印到 stdout）")
     args = parser.parse_args()
 
     async with httpx.AsyncClient() as client:

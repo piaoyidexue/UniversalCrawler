@@ -15,7 +15,7 @@ from sqlalchemy import text
 from crawler.advisor import diagnose as diagnose_mod
 from crawler.advisor import purity as purity_mod
 from crawler.advisor import recommend as recommend_mod
-from crawler.advisor.constants import TYPE_ID_NAMES
+from crawler.advisor.constants import TYPE_ID_NAMES, TYPE_TO_LOCAL_TYPE
 from crawler.advisor.plans import service
 from crawler.api.deps import DbSession, get_current_user
 from crawler.api.schemas import (
@@ -171,6 +171,95 @@ async def group_purity(
     if province_name is None:
         raise HTTPException(status_code=404, detail="省份投档模式未配置")
     return await purity_mod.group_purity(session, school_id, province_name, year)
+
+
+@router.get("/colleges/{school_id}/majors")
+async def school_majors(
+    session: DbSession,
+    school_id: int,
+    province_id: int = Query(ge=1),
+    type_id: int = Query(ge=1),
+    year: int | None = Query(default=None, description="指定年份（缺省取该省科类最新年）"),
+) -> dict:
+    """院校招生专业双源查询：score_special 分数线源优先，college_special 目录兜底。
+
+    响应 {items, source, total}：source="score" 时含位次/选科要求，
+    source="catalog" 时含学制/特色/学科评估等目录信息（无位次/选科）。
+    """
+    province_name = (
+        await session.execute(
+            text("SELECT province_name FROM gaokao_province_mode WHERE province_id = :p"),
+            {"p": province_id},
+        )
+    ).scalar_one_or_none()
+    local_type = TYPE_TO_LOCAL_TYPE.get(type_id)
+
+    # 1) 分数线源：该省（科类）最新年专业分数线（spname/special_group/min_section/sg_info）
+    if province_name is not None:
+        params: dict = {"sid": school_id, "prov": province_name}
+        type_sql = ""
+        if local_type:
+            type_sql = "AND local_type_name = :lt"
+            params["lt"] = local_type
+        if year is not None:
+            year_sql = "AND year = :yr"
+            params["yr"] = year
+        else:
+            year_sql = (
+                "AND year = (SELECT MAX(year) FROM gaokao_score_special "
+                "WHERE school_id = :sid AND local_province_name = :prov "
+                f"{type_sql})"
+            )
+        rows = (
+            await session.execute(
+                text(
+                    "SELECT spname, special_group, min_section, sg_info, sg_sxk, "
+                    "special_id, year "
+                    "FROM gaokao_score_special "
+                    "WHERE school_id = :sid AND local_province_name = :prov "
+                    f"{type_sql} {year_sql} "
+                    "ORDER BY min_section NULLS LAST, spname"
+                ),
+                params,
+            )
+        ).fetchall()
+        if rows:
+            items = [dict(r._mapping) | {"source": "score"} for r in rows]
+            return {
+                "school_id": school_id,
+                "source": "score",
+                "year": rows[0]._mapping["year"],
+                "items": items,
+                "total": len(items),
+            }
+
+    # 2) 目录兜底：开设专业目录（按 special_id 取最新年，无位次/选科）
+    params = {"sid": school_id}
+    year_sql = ""
+    if year is not None:
+        year_sql = "AND (year IS NULL OR year = :yr)"
+        params["yr"] = year
+    rows = (
+        await session.execute(
+            text(
+                "SELECT DISTINCT ON (special_id) special_id, special_name, limit_year, "
+                "nation_feature, province_feature, is_important, nation_first_class, "
+                "xueke_rank, xueke_rank_score, ruanke_rank, ruanke_level, "
+                "level2_name, level3_name, code, year "
+                "FROM gaokao_college_special WHERE school_id = :sid "
+                f"{year_sql} ORDER BY special_id, year DESC"
+            ),
+            params,
+        )
+    ).fetchall()
+    items = [dict(r._mapping) | {"source": "catalog"} for r in rows]
+    return {
+        "school_id": school_id,
+        "source": "catalog",
+        "note": "该省科类暂无专业分数线数据，展示开设专业目录（无位次/选科要求）",
+        "items": items,
+        "total": len(items),
+    }
 
 
 # ---- 防雷档案 ----

@@ -36,9 +36,7 @@ UA = {"User-Agent": "UniversalCrawler/1.2"}
 async def main() -> int:
     parser = argparse.ArgumentParser(description="掌上高考院校专业目录种子生成")
     parser.add_argument("--limit", type=int, default=None, help="仅取前 N 所学校（试采用）")
-    parser.add_argument(
-        "--out", default=None, help="输出 JSON 文件路径（缺省仅打印到 stdout）"
-    )
+    parser.add_argument("--out", default=None, help="输出 JSON 文件路径（缺省仅打印到 stdout）")
     args = parser.parse_args()
 
     async with httpx.AsyncClient() as client:

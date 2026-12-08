@@ -34,7 +34,7 @@ HEADERS = {"User-Agent": UA}
 DEFAULT_PROVINCE_ID = "62"
 DEFAULT_YEAR = "2022"
 REQ_INTERVAL = 1.5  # 请求间隔秒数（规避 api.eol.cn 1069 限流）
-MAX_JS_DOWNLOAD = 40          # 最多下载的 JS bundle 数量
+MAX_JS_DOWNLOAD = 40  # 最多下载的 JS bundle 数量
 MAX_JS_BYTES = 8 * 1024 * 1024  # 单个 JS 最大字节（超限跳过）
 # 位次/选科/招生计划相关关键词（用于 JS 内路径模式关联）
 CHANNEL_KEYWORDS = {
@@ -183,8 +183,10 @@ EOL_URI_CANDIDATES = [
     ("apidata/api/gk/rank/school", {}),
     ("apidata/api/gk/dxsdb/list", {}),
     # 招生计划
-    ("apidata/api/gk/plan/school", {"school_id": "34", "province_id": DEFAULT_PROVINCE_ID,
-                                    "year": DEFAULT_YEAR}),
+    (
+        "apidata/api/gk/plan/school",
+        {"school_id": "34", "province_id": DEFAULT_PROVINCE_ID, "year": DEFAULT_YEAR},
+    ),
     ("apidata/api/gk/plan/school", {"school_id": "140", "province_id": "11", "year": "2025"}),
     # 专业库（接口存在，参数待定）
     ("apidata/api/gk/special/lists", {}),

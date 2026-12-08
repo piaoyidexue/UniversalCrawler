@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from crawler.advisor.constants import TYPE_ID_NAMES, TYPE_TO_LOCAL_TYPE
 from crawler.api.deps import DbSession, get_current_user
 from crawler.api.schemas import GaokaoSyncConfigUpdate, MessageResponse, PageResponse
 from crawler.gaokao.service import service
@@ -283,3 +284,394 @@ async def list_score_sections(
     return await _query_page(
         session, "gaokao_score_section", _SECTION_COLS, where, params, page, page_size, "id"
     )
+
+
+# ---- 快速查找（院校/专业关键词 → 分数、学科排名、相关政策聚合） ----
+
+_QUICK_COLLEGE_LIMIT = 8
+_QUICK_MAJOR_LIMIT = 10
+
+
+@router.get("/quick-search")
+async def quick_search(
+    session: DbSession,
+    q: str = Query(min_length=1, max_length=50, description="院校名或专业名关键词"),
+) -> dict:
+    """快速查找：匹配院校/专业并聚合分数、学科排名、相关政策。
+
+    响应结构：
+    - colleges[i]：院校信息 + admissions（最新年投档线）+ catalog_majors（专业目录
+      含学科评估）+ scores（专业分数线）+ rules（专业级/院校级政策规则含原文）；
+    - majors[i]：专业维表行 + schools（开设院校按学科评估优先）+ scores（各校最新年）。
+    """
+    kw = f"%{q}%"
+
+    college_rows = (
+        await session.execute(
+            text(
+                """
+                SELECT school_id, name, province_name, city_name, level_name, type_name,
+                       nature_name, f985, f211, dual_class_name, belong, a_subject
+                FROM gaokao_college
+                WHERE name ILIKE :kw
+                ORDER BY (f985 IS TRUE) DESC, (f211 IS TRUE) DESC, school_id
+                LIMIT :limit
+                """
+            ),
+            {"kw": kw, "limit": _QUICK_COLLEGE_LIMIT},
+        )
+    ).fetchall()
+    college_ids = [r.school_id for r in college_rows]
+
+    major_rows = (
+        await session.execute(
+            text(
+                """
+                SELECT special_id, name, level2_name, level3_name, code
+                FROM gaokao_special
+                WHERE name ILIKE :kw OR level2_name ILIKE :kw OR level3_name ILIKE :kw
+                ORDER BY special_id
+                LIMIT :limit
+                """
+            ),
+            {"kw": kw, "limit": _QUICK_MAJOR_LIMIT},
+        )
+    ).fetchall()
+    major_ids = [r.special_id for r in major_rows]
+
+    colleges: list[dict] = [dict(r._mapping) for r in college_rows]
+    majors: list[dict] = [dict(r._mapping) for r in major_rows]
+
+    if college_ids:
+        # 投档线：每校最新年（多省多条，最多 3 条）
+        admission_rows = (
+            await session.execute(
+                text(
+                    """
+                    WITH ranked AS (
+                        SELECT school_id, year, local_province_name, local_type_name,
+                               local_batch_name, min, min_section,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY school_id
+                                   ORDER BY year DESC, min_section ASC NULLS LAST
+                               ) AS rn
+                        FROM gaokao_score_province
+                        WHERE school_id = ANY(:ids)
+                    )
+                    SELECT school_id, year, local_province_name, local_type_name,
+                           local_batch_name, min, min_section
+                    FROM ranked WHERE rn <= 3
+                    """
+                ),
+                {"ids": college_ids},
+            )
+        ).fetchall()
+        # 专业目录：学科评估/特色专业标注（有排名优先）
+        catalog_rows = (
+            await session.execute(
+                text(
+                    """
+                    SELECT school_id, special_name, level2_name, level3_name,
+                           xueke_rank, xueke_rank_score, nation_feature,
+                           nation_first_class, ruanke_rank, ruanke_level, limit_year
+                    FROM gaokao_college_special
+                    WHERE school_id = ANY(:ids)
+                    ORDER BY school_id,
+                             (xueke_rank_score IS NOT NULL) DESC,
+                             (nation_first_class IS NOT NULL) DESC,
+                             special_name
+                    """
+                ),
+                {"ids": college_ids},
+            )
+        ).fetchall()
+        # 专业分数线：每校最新年 top 10（位次升序）
+        score_rows = (
+            await session.execute(
+                text(
+                    """
+                    WITH ranked AS (
+                        SELECT school_id, spname, year, min, min_section, sg_info,
+                               local_province_name, local_type_name,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY school_id
+                                   ORDER BY year DESC, min_section ASC NULLS LAST
+                               ) AS rn
+                        FROM gaokao_score_special
+                        WHERE school_id = ANY(:ids)
+                    )
+                    SELECT school_id, spname, year, min, min_section, sg_info,
+                           local_province_name, local_type_name
+                    FROM ranked WHERE rn <= 10
+                    """
+                ),
+                {"ids": college_ids},
+            )
+        ).fetchall()
+        # 政策规则：专业级（rule_key 带冒号）+ 院校级，quote 为章程原文
+        rule_rows = (
+            await session.execute(
+                text(
+                    """
+                    SELECT school_id, policy_type, policy_name, rule_key,
+                           rule_content, confidence, effective_year
+                    FROM gaokao_policy_rule
+                    WHERE school_id = ANY(:ids)
+                    ORDER BY school_id, policy_type, rule_key
+                    LIMIT 300
+                    """
+                ),
+                {"ids": college_ids},
+            )
+        ).fetchall()
+
+        adm_by_school: dict[int, list[dict]] = {}
+        for r in admission_rows:
+            adm_by_school.setdefault(r.school_id, []).append(dict(r._mapping))
+        catalog_by_school: dict[int, list[dict]] = {}
+        for r in catalog_rows:
+            catalog_by_school.setdefault(r.school_id, []).append(dict(r._mapping))
+        scores_by_school: dict[int, list[dict]] = {}
+        for r in score_rows:
+            scores_by_school.setdefault(r.school_id, []).append(dict(r._mapping))
+        rules_by_school: dict[int, list[dict]] = {}
+        for r in rule_rows:
+            content = r.rule_content or {}
+            rules_by_school.setdefault(r.school_id, []).append(
+                {
+                    "policy_type": r.policy_type,
+                    "policy_name": r.policy_name,
+                    "rule_key": r.rule_key,
+                    "effective_year": r.effective_year,
+                    "confidence": float(r.confidence) if r.confidence is not None else None,
+                    "major_name": content.get("major_name"),
+                    "quote": content.get("quote") or "",
+                    "content": {k: v for k, v in content.items() if k != "quote"},
+                }
+            )
+        for college in colleges:
+            sid = college["school_id"]
+            college["admissions"] = adm_by_school.get(sid, [])
+            college["catalog_majors"] = catalog_by_school.get(sid, [])
+            college["scores"] = scores_by_school.get(sid, [])
+            college["rules"] = rules_by_school.get(sid, [])
+
+    if major_ids:
+        # 开设院校（学科评估优先、985 优先）
+        major_school_rows = (
+            await session.execute(
+                text(
+                    """
+                    SELECT cs.special_id, cs.school_id, c.name AS school_name,
+                           c.province_name, c.f985, c.f211, c.dual_class_name,
+                           cs.xueke_rank, cs.xueke_rank_score, cs.nation_feature,
+                           cs.nation_first_class, cs.limit_year
+                    FROM gaokao_college_special cs
+                    JOIN gaokao_college c ON c.school_id = cs.school_id
+                    WHERE cs.special_id = ANY(:ids)
+                    ORDER BY cs.special_id,
+                             (cs.xueke_rank_score IS NOT NULL) DESC,
+                             (c.f985 IS TRUE) DESC,
+                             c.school_id
+                    LIMIT 200
+                    """
+                ),
+                {"ids": major_ids},
+            )
+        ).fetchall()
+        # 该专业各校最新年分数线（一行/校）
+        major_score_rows = (
+            await session.execute(
+                text(
+                    """
+                    WITH ranked AS (
+                        SELECT special_id, school_id, spname, year, min, min_section,
+                               local_province_name,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY school_id, special_id
+                                   ORDER BY year DESC, min_section ASC NULLS LAST
+                               ) AS rn
+                        FROM gaokao_score_special
+                        WHERE special_id = ANY(:ids)
+                    )
+                    SELECT special_id, school_id, spname, year, min, min_section,
+                           local_province_name
+                    FROM ranked WHERE rn = 1
+                    """
+                ),
+                {"ids": major_ids},
+            )
+        ).fetchall()
+
+        schools_by_major: dict[int, list[dict]] = {}
+        for r in major_school_rows:
+            schools_by_major.setdefault(r.special_id, []).append(dict(r._mapping))
+        scores_by_major: dict[int, dict] = {}
+        for r in major_score_rows:
+            scores_by_major.setdefault(r.special_id, {}).setdefault(r.school_id, dict(r._mapping))
+        for major in majors:
+            sid = major["special_id"]
+            school_list = schools_by_major.get(sid, [])
+            # 把各校最新年分数合并进开设院校行（无分数线则缺省）
+            for school in school_list:
+                school["latest_score"] = scores_by_major.get(sid, {}).get(school["school_id"])
+            major["schools"] = school_list
+
+    return {"query": q, "colleges": colleges, "majors": majors}
+
+
+# ---- 分数/位次反查（输入分数或位次 → 冲稳保院校专业） ----
+
+_REVERSE_LIMIT = 500  # 返回行数上限（超出仅截断，counts 仍为全量统计）
+# 分数口径分档（diff = 专业最低分 - 考生分）：冲 [10,25) 稳 [-10,10) 保 <-10，≥25 排除
+_RUSH_DIFF = (10.0, 25.0)
+_STEADY_DIFF = (-10.0, 10.0)
+# 位次口径分档（ratio = 专业最低位次 / 考生位次）：冲 [0.7,0.9) 稳 [0.9,1.1) 保 ≥1.1，<0.7 排除
+_RUSH_RATIO = (0.7, 0.9)
+_STEADY_RATIO = (0.9, 1.1)
+
+
+@router.get("/reverse-search")
+async def reverse_search(
+    session: DbSession,
+    mode: str = Query(pattern="^(score|rank)$", description="score=按分数反查 rank=按位次反查"),
+    value: float = Query(gt=0, description="分数或位次数值"),
+    province_id: int = Query(ge=1, description="省份（gaokao_province_mode）"),
+    type_id: int | None = Query(default=None, description="科类（一分一段口径，缺省不过滤）"),
+    year: int | None = Query(default=None, ge=1990, le=2100, description="年份（缺省取最新年）"),
+) -> dict:
+    """按分数/位次反查可报院校专业：冲/稳/保三档，专业分数线粒度。
+
+    数据源 gaokao_score_special（该省该年本科批专业分数线），score 模式按
+    最低分差值分档，rank 模式按最低位次倍率分档；与 advisor 推荐的概率口径
+    （rank ≤ 0.9·lo 保 / (lo, mid] 稳 / > mid 冲）保持同向。
+    """
+    province_row = (
+        await session.execute(
+            text("SELECT province_name FROM gaokao_province_mode WHERE province_id = :p"),
+            {"p": province_id},
+        )
+    ).fetchone()
+    province_name = province_row[0] if province_row else None
+    local_type = TYPE_TO_LOCAL_TYPE.get(type_id) if type_id is not None else None
+    type_limited = type_id is not None and local_type is None
+
+    empty = {
+        "mode": mode,
+        "value": value,
+        "province_id": province_id,
+        "province_name": province_name,
+        "type_id": type_id,
+        "type_name": TYPE_ID_NAMES.get(type_id) if type_id is not None else None,
+        "type_limited": type_limited,
+        "year": None,
+        "total": 0,
+        "counts": {"冲": 0, "稳": 0, "保": 0},
+        "items": [],
+        "truncated": False,
+        "notes": [],
+    }
+    if province_name is None:
+        empty["notes"] = ["省份投档模式未配置，无法反查"]
+        return empty
+
+    max_year = (
+        await session.execute(
+            text(
+                "SELECT MAX(year) FROM gaokao_score_special "
+                "WHERE local_province_name = :prov"
+            ),
+            {"prov": province_name},
+        )
+    ).scalar_one_or_none()
+    if max_year is None:
+        empty["notes"] = ["该省暂无专业分数线数据"]
+        return empty
+
+    # 年份缺省时从最新年起逐年回退（最多 3 年）：最新年可能因当年数据未发布
+    # 或爬取中断而不完整，回退到首个能产出冲稳保结果的年份；显式指定年份不回退。
+    if year is not None:
+        year_candidates = [year]
+    else:
+        year_candidates = [y for y in range(max_year, max(1990, max_year - 3), -1)]
+
+    # 候选：该省该年本科批专业分数线，每校每专业取一行（DISTINCT ON 防同年多批次重复）；
+    # 分档（冲 → 稳 → 保，组内按线升序贴近考生水平）随年份循环执行，
+    # 以便年份回退以“分档后有结果”为判据（最新年数据不完整时回退旧年）。
+    items: list[dict] = []
+    counts = {"冲": 0, "稳": 0, "保": 0}
+    target_year: int | None = None
+    for target_year in year_candidates:
+        sql = (
+            "SELECT DISTINCT ON (s.school_id, s.spname) "
+            "s.school_id, c.name AS school_name, s.spname, s.year, s.min, s.min_section, "
+            "s.sg_info, s.special_group, s.local_batch_name, s.zslx_name, "
+            "c.province_name AS college_province, c.city_name, c.nature_name, "
+            "c.f985, c.f211, c.dual_class_name "
+            "FROM gaokao_score_special s "
+            "JOIN gaokao_college c ON c.school_id = s.school_id "
+            "WHERE s.local_province_name = :prov AND s.year = :yr "
+            # 新高考省本科批次命名不含“本科”（如山东“普通类一段”、浙江“平行录取一段”），
+            # 按 %本科% 过滤会整体漏掉；反选排除专科批/专科提前批/普通类二段。
+            "AND (s.local_batch_name IS NULL OR "
+            "     (s.local_batch_name NOT LIKE '%专科%' "
+            "      AND s.local_batch_name NOT LIKE '%二段%')) "
+            # 体育/艺术类 min 为综合分（如 1158），值域与普通文化分不同，
+            # 混入会污染冲稳保分档，直接排除。
+            "AND (s.local_type_name IS NULL "
+            "     OR s.local_type_name NOT IN ('体育类', '艺术类')) "
+        )
+        params: dict = {"prov": province_name, "yr": target_year}
+        if local_type:
+            sql += "AND s.local_type_name = :lt "
+            params["lt"] = local_type
+        if mode == "score":
+            sql += "AND s.min IS NOT NULL "
+        else:
+            sql += "AND s.min_section IS NOT NULL AND s.min_section > 0 "
+        sql += "ORDER BY s.school_id, s.spname, s.year DESC, s.id"
+        rows = (await session.execute(text(sql), params)).fetchall()
+        items = []
+        counts = {"冲": 0, "稳": 0, "保": 0}
+        for r in rows:
+            item = dict(r._mapping)
+            if mode == "score":
+                diff = round(float(item["min"]) - value, 1)
+                if diff >= _RUSH_DIFF[1]:  # 线高于考生分 25+，希望渺茫
+                    continue
+                tag = (
+                    "冲" if diff >= _RUSH_DIFF[0] else ("稳" if diff >= _STEADY_DIFF[0] else "保")
+                )
+                item["diff"] = diff
+            else:
+                ratio = float(item["min_section"]) / value
+                if ratio < _RUSH_RATIO[0]:
+                    continue
+                tag = (
+                    "冲"
+                    if ratio < _STEADY_RATIO[0]
+                    else ("稳" if ratio < _STEADY_RATIO[1] else "保")
+                )
+                item["ratio"] = round(ratio, 2)
+            item["tag"] = tag
+            counts[tag] += 1
+            items.append(item)
+        if items or year is not None:
+            break
+
+    tag_order = {"冲": 0, "稳": 1, "保": 2}
+    if mode == "score":
+        items.sort(key=lambda it: (tag_order[it["tag"]], abs(it["diff"])))
+    else:
+        items.sort(key=lambda it: (tag_order[it["tag"]], abs(it["ratio"] - 1.0)))
+
+    return {
+        **empty,
+        "year": target_year,
+        "max_year": max_year,
+        "total": sum(counts.values()),
+        "counts": counts,
+        "items": items[:_REVERSE_LIMIT],
+        "truncated": len(items) > _REVERSE_LIMIT,
+        "notes": ["科类区分数据不完整，反查未按文理过滤"] if type_limited else [],
+    }

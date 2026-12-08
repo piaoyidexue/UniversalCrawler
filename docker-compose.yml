@@ -253,6 +253,14 @@ services:
       DISPATCHER_POLL_INTERVAL: ${DISPATCHER_POLL_INTERVAL:-2.0}
       DISPATCHER_MAX_WORKERS: ${DISPATCHER_MAX_WORKERS:-2}
       DISPATCHER_HEARTBEAT_TIMEOUT: ${DISPATCHER_HEARTBEAT_TIMEOUT:-30}
+      # 抓取速率（Scrapy settings，经 crawler.core.config 环境变量注入）：
+      # 对 api.eol.cn 实测 ~8 req/s 持续 2 分钟即触发网关限流（1069 业务码 +
+      # HTTP 503，惩罚窗口约 10 分钟且翻页链断裂造成数据缺口）；
+      # DOWNLOAD_DELAY=1.0 且 domain 并发=1（真实 1 req/s）实测稳定，
+      # domain 并发=2（真实 2 req/s）数分钟即触发 1069，提速须谨慎评估。
+      CONCURRENT_REQUESTS: ${CRAWL_CONCURRENT_REQUESTS:-8}
+      CONCURRENT_REQUESTS_PER_DOMAIN: ${CRAWL_CONCURRENT_REQUESTS_PER_DOMAIN:-1}
+      DOWNLOAD_DELAY: ${CRAWL_DOWNLOAD_DELAY:-1.0}
       TZ: Asia/Shanghai
     volumes:
       # JOBDIR 断点续爬数据（data/jobs/task_{id}）与任务日志（data/logs/task_{id}.log）

@@ -112,9 +112,242 @@ _MAJOR_NAME_RE = re.compile(r"([\u4e00-\u9fa5A-Za-z]{2,12}?(?:类)?专业)")
 # 通用模式误捕噪声（"招生专业""服从专业调剂"等不含专业名的常见搭配）
 _MAJOR_NAME_NOISE: frozenset[str] = frozenset(
     {
-        "服从", "不区分", "相关", "其他", "所有", "任何", "若干", "各类", "某些",
-        "部分", "相应", "不同", "上述", "以下", "限报", "限招", "招生", "招收",
-        "开设", "新增", "热门", "冷门", "王牌", "特殊", "普通类",
+        "服从",
+        "不区分",
+        "相关",
+        "其他",
+        "所有",
+        "任何",
+        "若干",
+        "各类",
+        "某些",
+        "部分",
+        "相应",
+        "不同",
+        "上述",
+        "以下",
+        "限报",
+        "限招",
+        "招生",
+        "招收",
+        "开设",
+        "新增",
+        "热门",
+        "冷门",
+        "王牌",
+        "特殊",
+        "普通类",
+        "中外合作办学",
+        "省部级",
+        "国家级",
+    }
+)
+# 通用模式捕获串的校名/招生噪声词（剥离前缀用："北京大学普通高考外语类" → "外语类"）
+_MAJOR_PREFIX_NOISE: tuple[str, ...] = (
+    "大学",
+    "学院",
+    "学校",
+    "高考",
+    "招生",
+    "统招",
+    "普通",
+    "批次",
+    "办学",
+    "志愿",
+    "填报",
+    "报考",
+    "本科",
+    "一流",
+    "录取",
+    "选考",
+    "科目",
+    "我校",
+    "我院",
+    "该校",
+    "本院",
+    "新生",
+    "定向培养",
+    "提前批",
+    "条件",
+    "说明",
+    "的",
+    "非",
+    "到",
+    "在",
+    "对",
+    "各",
+    "及",
+    "计划",
+    "专科",
+    "考生",
+    "院校",
+    "校区",
+    "分校",
+    "进行",
+    "培养",
+    "级差",
+    "上述",
+)
+# 结尾虚词/招生噪声（剥离后名称以此结尾 → 非专业名，丢弃）
+_MAJOR_TAIL_NOISE: frozenset[str] = frozenset(
+    {
+        # 单字虚词/量词/方位/序数
+        "该",
+        "时",
+        "及",
+        "和",
+        "或",
+        "所",
+        "等",
+        "中",
+        "都",
+        "且",
+        "不",
+        "有",
+        "了",
+        "上",
+        "下",
+        "其",
+        "此",
+        "按",
+        "如",
+        "而",
+        "将",
+        "须",
+        "可",
+        "被",
+        "并",
+        "仅",
+        "只",
+        "共",
+        "与",
+        "后",
+        "前",
+        "为",
+        "由",
+        "从",
+        "个",
+        "条",
+        "项",
+        "分",
+        "生",
+        "数",
+        "额",
+        "转",
+        "换",
+        "退",
+        "档",
+        "省",
+        "区",
+        "县",
+        "市",
+        "考",
+        "批",
+        "次",
+        "人",
+        "者",
+        "的",
+        "各",
+        "到",
+        "在",
+        "对",
+        "一",
+        "二",
+        "三",
+        "四",
+        "五",
+        "六",
+        "七",
+        "八",
+        "九",
+        "十",
+        "年",
+        "级",
+        "投",
+        "过",
+        "设",
+        "些",
+        "单",
+        "亚",
+        # 双字及以上招生/规则噪声尾
+        "比例",
+        "原则",
+        "规则",
+        "要求",
+        "情况",
+        "调整",
+        "安排",
+        "分配",
+        "调剂",
+        "培养",
+        "计划",
+        "批次",
+        "投档",
+        "录取",
+        "报考",
+        "填报",
+        "选考",
+        "考生",
+        "学生",
+        "院校",
+        "院系",
+        "校区",
+        "分校",
+        "省份",
+        "区域",
+        "规定",
+        "进行",
+        "确定",
+        "满足",
+        "服从",
+        "遵循",
+        "出现",
+        "允许",
+        "参加",
+        "学习",
+        "申请",
+        "预读",
+        "提交",
+        "实行",
+        "依次",
+        "严格",
+        "按照",
+        "相关",
+        "相应",
+        "对口",
+        "相同",
+        "相近",
+        "以上",
+        "以下",
+        "上述",
+        "缺额",
+        "不足",
+        "不超过",
+        "不得",
+        "不能",
+        "第一",
+        "第二",
+        "第三",
+        "第九",
+        "省分",
+        "特色",
+        "订单",
+        "校考",
+        "专科",
+        "须满足",
+        "项目",
+        "单招",
+        "所填",
+        "所设",
+        "振兴",
+        "级差",
+        "超过",
+        "配置",
+        "特殊",
+        "其它",
+        "其他",
+        "相关类",
+        "医学相关类",
     }
 )
 _MAJOR_WINDOW = 40  # 命中句前后专业名感知窗口字数
@@ -162,6 +395,43 @@ def split_charter_sections(text: str) -> list[str]:
     return sections or [text]
 
 
+def _clean_major_name(raw: str) -> str | None:
+    """剥离捕获串中的校名/招生噪声词，返回有效专业名或 None。
+
+    优先在捕获串内取最右 MAJOR_KEYWORDS 命中（“报考我校艺术类”→“艺术类”）；
+    无关键词命中时按噪声词从右向左逐词剥离（“北京大学普通高考外语类”→“外语类”）；
+    剥离后过短（<2 字）视为噪声丢弃。
+    """
+    # 1) 关键词二次定位：仅当前缀含噪声词时才截短到关键词
+    #    （“报考我校艺术类”→“艺术类”；“商务英语”前缀无噪声 → 保留完整名）
+    best: tuple[int, str] | None = None
+    for kw in MAJOR_KEYWORDS:
+        idx = raw.rfind(kw)
+        if idx < 0 or (best is not None and idx <= best[0]):
+            continue
+        if not any(noise in raw[:idx] for noise in _MAJOR_PREFIX_NOISE):
+            continue
+        best = (idx, kw + "类" if raw.find(kw + "类", idx) == idx else kw)
+    if best is not None:
+        return best[1]
+    # 2) 噪声词剥离
+    name = raw
+    while True:
+        cleaned = False
+        for noise in _MAJOR_PREFIX_NOISE:
+            idx = name.rfind(noise)
+            if idx >= 0:
+                name = name[idx + len(noise) :]
+                cleaned = True
+        if not cleaned:
+            break
+    # 3) 结尾虚词/招生噪声过滤（1-4 字尾切片命中即弃）
+    for width in (1, 2, 3, 4):
+        if name[-width:] in _MAJOR_TAIL_NOISE:
+            return None
+    return name if len(name) >= 2 else None
+
+
 def _major_names_in(text: str, exclude: set[str] | None = None) -> list[tuple[str, int]]:
     """捕获文本内专业名列表（名, 位置）：通用"XX专业/XX类专业"模式优先，MAJOR_KEYWORDS 兜底。
 
@@ -173,7 +443,8 @@ def _major_names_in(text: str, exclude: set[str] | None = None) -> list[tuple[st
     for m in _MAJOR_NAME_RE.finditer(text):
         raw = m.group(1)
         name = raw[: -len("专业")] if raw.endswith("专业") else raw
-        if not name or name.endswith("的") or name in _MAJOR_NAME_NOISE:
+        name = _clean_major_name(name)
+        if name is None or name.endswith("的") or name in _MAJOR_NAME_NOISE:
             continue
         if all(name != n for n, _ in found):
             found.append((name, m.start()))
@@ -181,6 +452,11 @@ def _major_names_in(text: str, exclude: set[str] | None = None) -> list[tuple[st
         if kw in exclude or kw in _LANG_ONLY_KEYWORDS:
             continue
         idx = text.find(kw)
+        if idx < 0:
+            continue
+        # 校名粘连（“师范大学”中的“师范”）不作专业名候选，向后继续找
+        while idx >= 0 and text[idx + len(kw) : idx + len(kw) + 2] in ("大学", "学院"):
+            idx = text.find(kw, idx + len(kw))
         if idx < 0:
             continue
         name = kw + "类" if text.find(kw + "类") >= 0 else kw

@@ -77,12 +77,15 @@ LIMIT :limit OFFSET :offset
 """
 
 # special 维表聚合：以院校专业目录为权威来源，同 special_id 取首条
+# ON CONFLICT DO NOTHING：全量模式 DELETE 后无冲突；子集模式（集成测试）
+# 跳过 DELETE 时对已存在 special_id 幂等保底，不清除存量。
 _SPECIAL_AGGREGATE_SQL = """
 INSERT INTO gaokao_special (special_id, name, level2_name, level3_name, code)
 SELECT DISTINCT ON (special_id)
        special_id, special_name, level2_name, level3_name, code
 FROM gaokao_college_special
 WHERE special_name IS NOT NULL
+ON CONFLICT (special_id) DO NOTHING
 """
 
 
@@ -493,22 +496,39 @@ async def _backfill_strength(conn: AsyncConnection, strength_map: dict[int, dict
     await conn.execute(stmt, params)
 
 
+# 子集模式（extra_like 非 None，集成测试专用）下各域的 upsert 唯一键：
+# 跳过 DELETE 后按唯一约束幂等合并，避免测试 url_subset 重建清空生产业务表。
+# score_province 无自然唯一键，子集模式仅拉取变换不落库。
+_SUBSET_UPSERT_KEYS: dict[str, list[str]] = {
+    "college": ["school_id"],
+    "college_special": ["school_id", "special_id", "year"],
+    "score_special": ["source_id"],
+    "score_section": ["province_id", "year", "type_id", "level_id", "batch_name", "score"],
+}
+
+
 async def rebuild_domain(conn: AsyncConnection, domain: str, extra_like: str | None = None) -> dict:
     """全量重建一个域：DELETE + 分批 INSERT，返回 {"rows": n}。
 
+    extra_like 非 None 时为子集模式（集成测试专用）：跳过 DELETE，按唯一键
+    幂等 upsert，不破坏存量生产数据。
     由调用方负责事务边界（本函数不 commit）。
     """
     spec = DOMAIN_SPECS[domain]
+    subset = extra_like is not None
 
     # special 维表为聚合域：直接从 college_special 生成
     if domain == "special":
-        await conn.execute(text("DELETE FROM gaokao_special"))
+        if not subset:
+            await conn.execute(text("DELETE FROM gaokao_special"))
         await conn.execute(text(_SPECIAL_AGGREGATE_SQL))
         count = (await conn.execute(text("SELECT COUNT(*) FROM gaokao_special"))).scalar_one()
         return {"rows": count}
 
     table = spec["table"]
-    await conn.execute(text(f"DELETE FROM {table.__tablename__}"))
+    if not subset:
+        await conn.execute(text(f"DELETE FROM {table.__tablename__}"))
+    upsert_keys = _SUBSET_UPSERT_KEYS.get(domain) if subset else None
 
     total = 0
     strength_map: dict[int, dict] = {}
@@ -524,9 +544,19 @@ async def rebuild_domain(conn: AsyncConnection, domain: str, extra_like: str | N
                         strength_map[school_id] = strength
             else:
                 rows.extend(spec["transform"](content, url))
+        if subset and upsert_keys is None:
+            total += len(rows)  # 无唯一键域（score_province）：仅统计不落库
+            continue
         for chunk in _chunks(rows, INSERT_BATCH):
-            await conn.execute(table.__table__.insert().values(chunk))
-            total += len(chunk)
+            if subset:
+                total += await upsert_rows(conn, table, chunk, upsert_keys)
+            else:
+                # 全量模式：同一 source_id 可能出现在多个 URL 的内容中（如断点补爬
+                # 生成的 URL 参数顺序差异），按唯一约束冲突静默跳过，保留首条。
+                await conn.execute(pg_insert(table).values(chunk).on_conflict_do_nothing())
+                # asyncpg 对 ON CONFLICT DO NOTHING 的 rowcount 不可靠，
+                # 以批次行数计（全量模式先 DELETE，跨行重复仅少数）
+                total += len(chunk)
 
     if domain == "college_special" and strength_map:
         await _backfill_strength(conn, strength_map)

@@ -226,7 +226,11 @@ async def recommend(
         "FROM gaokao_score_province p "
         "LEFT JOIN gaokao_college c ON c.school_id = p.school_id "
         "WHERE p.local_province_name = :prov AND p.year = :year "
-        "AND p.local_batch_name LIKE '%本科%' "
+        # 新高考省本科批次命名不含“本科”（如山东“普通类一段”），
+        # 反选排除专科批/专科提前批/普通类二段。
+        "AND (p.local_batch_name IS NULL OR "
+        "     (p.local_batch_name NOT LIKE '%专科%' "
+        "      AND p.local_batch_name NOT LIKE '%二段%')) "
         "AND p.min_section IS NOT NULL AND p.min_section > 0 "
     )
     params: dict = {"prov": province_name, "year": max_year}
@@ -242,7 +246,9 @@ async def recommend(
         "FROM gaokao_score_province "
         "WHERE local_province_name = :prov "
         "AND year BETWEEN :y0 AND :y1 "
-        "AND local_batch_name LIKE '%本科%' "
+        "AND (local_batch_name IS NULL OR "
+        "     (local_batch_name NOT LIKE '%专科%' "
+        "      AND local_batch_name NOT LIKE '%二段%')) "
         "AND min_section IS NOT NULL AND min_section > 0 "
     )
     history_params: dict = {"prov": province_name, "y0": max_year - 2, "y1": max_year}
@@ -374,7 +380,9 @@ async def college_evidence(
     sql = (
         "SELECT year, MIN(min_section) AS ms FROM gaokao_score_province "
         "WHERE school_id = :s AND local_province_name = :prov "
-        "AND local_batch_name LIKE '%本科%' "
+        "AND (local_batch_name IS NULL OR "
+        "     (local_batch_name NOT LIKE '%专科%' "
+        "      AND local_batch_name NOT LIKE '%二段%')) "
         "AND min_section IS NOT NULL AND min_section > 0 "
     )
     params: dict = {"s": school_id, "prov": province_name}

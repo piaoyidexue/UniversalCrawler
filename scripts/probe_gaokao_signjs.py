@@ -67,8 +67,8 @@ async def main() -> int:
             # 提取签名相关全局配置：SIGN 密钥、白名单、md5/u 函数
             for pattern, label in (
                 (r'SIGN[:=]\s*["\']([^"\']{4,64})["\']', "SIGN 密钥"),
-                (r'SIGN\s*=\s*([\w.$]+)', "SIGN 变量引用"),
-                (r'whitelist|WHITE_LIST', "白名单关键字"),
+                (r"SIGN\s*=\s*([\w.$]+)", "SIGN 变量引用"),
+                (r"whitelist|WHITE_LIST", "白名单关键字"),
             ):
                 for m in re.finditer(pattern, text):
                     s = max(0, m.start() - 150)

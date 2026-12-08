@@ -1,7 +1,8 @@
 """志愿填报同步集成测试：小范围 URL 拉取真实内容 -> 变换 -> 幂等 upsert。
 
-- 仅拉取极少 URL 子集（page=1 / 单省 / 单校），不清空业务表（幂等 upsert，
-  正式全量同步的 DELETE+INSERT 会覆盖测试写入）；
+- 仅拉取极少 URL 子集（page=1 / 单省 / 单校）；
+- run_sync 子集模式（url_subset 非 None）跳过 DELETE，仅按唯一键幂等 upsert，
+  不清空存量生产数据；
 - 依赖 Docker PG（conftest 自动探测，不可达跳过）。
 """
 
@@ -202,8 +203,7 @@ class TestGaokaoServiceRegression:
     async def test_service_run_sync_end_to_end(self, nullpool_factory):
         """service.run_sync 小范围端到端：建作业、六域重建、stats、config 时间戳。
 
-        注意：run_sync 为全量重建语义（DELETE + INSERT 子集），本测试会清空
-        业务表并仅重建 page=1 子集；测试后需全量同步恢复。放本文件最后执行。
+        url_subset 子集模式跳过 DELETE（仅幂等 upsert），不破坏存量生产数据；
         服务注入 NullPool 工厂，避免全局引擎连接池绑定其他事件循环。
         """
         svc = GaokaoSyncService(session_factory=nullpool_factory)

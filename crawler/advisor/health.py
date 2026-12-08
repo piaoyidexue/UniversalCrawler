@@ -27,11 +27,13 @@ def check_plan_health(
     mode: str | None,
     volunteer_max: int,
     batch_rule: dict | None = None,
+    extra_checks: list[dict] | None = None,
 ) -> dict:
     """体检：返回检查项列表与健康度评分。
 
     batch_rule：政策引擎 batch_rule 规则（volunteer_max/adjust 优先，province_mode seed 兜底），
-    为 None 时结构校验仅依据 province_mode。
+    为 None 时结构校验仅依据 province_mode；extra_checks 附加检查项（如专业级检查），
+    与结构校验一并计入评分。
     """
     checks: list[dict] = []
 
@@ -91,6 +93,10 @@ def check_plan_health(
     checks.extend(
         validate_plan_structure(items, batch_rule, {"mode": mode, "volunteer_max": volunteer_max})
     )
+
+    # 5. 附加检查项（专业级选科/限制等，一并计入评分）
+    if extra_checks:
+        checks.extend(extra_checks)
 
     score = max(0, 100 - sum(_LEVEL_WEIGHTS[c["level"]] for c in checks))
     return {"score": score, "checks": checks}

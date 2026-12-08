@@ -3,6 +3,7 @@
 import asyncio
 
 from crawler.advisor.policy_engine import (
+    check_major_subjects,
     hard_filter,
     load_rules,
     simulate_bidding,
@@ -338,3 +339,154 @@ class TestValidatePlanStructure:
         items = [_plan_item(adjust=False, probability=50)]
         checks = validate_plan_structure(items, None, {"mode": "专业+院校", "volunteer_max": 96})
         assert not any(c["code"] == "no_adjust" for c in checks)
+
+
+class TestHardFilterMajorLevel:
+    """hard_filter 专业级优先：专业级规则命中意向专业才纳入判定，未命中跳过不误杀。"""
+
+    def test_major_rule_hit(self):
+        content = {"subject": "英语", "min_score": 110, "major_name": "临床医学"}
+        rs = _restriction_set("single_score-英语:临床医学", content)
+        results = hard_filter(
+            {"物理", "化学", "生物"}, {"english_score": 100}, rs, major_names=["临床医学"]
+        )
+        assert len(results) == 1
+        assert results[0].dimension == "single_score"
+        assert "临床医学" in results[0].reason
+
+    def test_major_rule_miss_skipped(self):
+        # 专业级规则未命中意向专业：跳过不误杀（即使成绩不达标）
+        content = {"subject": "英语", "min_score": 110, "major_name": "临床医学"}
+        rs = _restriction_set("single_score-英语:临床医学", content)
+        assert (
+            hard_filter(
+                {"物理", "化学", "生物"},
+                {"english_score": 100},
+                rs,
+                major_names=["计算机科学与技术"],
+            )
+            == []
+        )
+
+    def test_no_major_names_falls_back_school_level(self):
+        # 无意向专业：专业级规则跳过，仅院校级规则判定（120 分通过 110 分门槛 → 不报）
+        rule_set = {
+            "major_restriction": [
+                {
+                    "policy_type": "major_restriction",
+                    "rule_key": "single_score-英语",
+                    "rule_content": {"subject": "英语", "min_score": 110},
+                    "source_document_id": 8,
+                },
+                {
+                    "policy_type": "major_restriction",
+                    "rule_key": "single_score-英语:临床医学",
+                    "rule_content": {"subject": "英语", "min_score": 130, "major_name": "临床医学"},
+                    "source_document_id": 8,
+                },
+            ]
+        }
+        assert hard_filter({"物理", "化学", "生物"}, {"english_score": 120}, rule_set) == []
+        # 命中意向专业后：专业级规则纳入判定（120 分低于 130 分门槛 → 报 1 条）
+        results = hard_filter(
+            {"物理", "化学", "生物"}, {"english_score": 120}, rule_set, major_names=["临床医学"]
+        )
+        assert len(results) == 1
+        assert "130" in results[0].reason
+
+    def test_major_from_rule_key_suffix(self):
+        # content 无 major_name 时从 rule_key 后缀解析专业名
+        content = {"subject": "英语", "min_score": 110}
+        rs = _restriction_set("single_score-英语:临床医学", content)
+        assert (
+            len(
+                hard_filter(
+                    {"物理", "化学", "生物"}, {"english_score": 100}, rs, major_names=["临床医学"]
+                )
+            )
+            == 1
+        )
+        assert (
+            hard_filter(
+                {"物理", "化学", "生物"}, {"english_score": 100}, rs, major_names=["口腔医学"]
+            )
+            == []
+        )
+
+    def test_major_class_prefix_hit(self):
+        # "计算机类"专业级规则命中意向"计算机科学与技术"（类前缀）
+        content = {"subject": "数学", "min_score": 120, "major_name": "计算机类"}
+        rs = _restriction_set("single_score-数学:计算机类", content)
+        results = hard_filter(
+            {"物理", "化学", "生物"}, {"math_score": 100}, rs, major_names=["计算机科学与技术"]
+        )
+        assert len(results) == 1
+
+    def test_language_major_rule(self):
+        content = {"language": "英语", "restrict": True, "major_name": "英语"}
+        rs = _restriction_set("language:英语", content)
+        results = hard_filter(
+            {"物理", "化学", "生物"}, {"foreign_language": "日语"}, rs, major_names=["英语"]
+        )
+        assert len(results) == 1
+        assert results[0].dimension == "language"
+        # 意向专业未命中：跳过不误杀
+        assert (
+            hard_filter(
+                {"物理", "化学", "生物"}, {"foreign_language": "日语"}, rs, major_names=["日语"]
+            )
+            == []
+        )
+
+    def test_health_major_rule(self):
+        content = {"color_vision": "色弱", "action": "不予录取", "major_name": "护理学"}
+        rs = _restriction_set("health:护理学", content)
+        assert len(hard_filter(None, {"color_vision": "色弱"}, rs, major_names=["护理学"])) == 1
+        assert hard_filter(None, {"color_vision": "色弱"}, rs, major_names=["法学"]) == []
+
+
+class TestCheckMajorSubjects:
+    def test_match_ok(self):
+        rows = [
+            {
+                "spname": "计算机科学与技术",
+                "sg_info": "首选物理，再选化学/生物(2选1)",
+                "sg_sxk": None,
+            }
+        ]
+        assert check_major_subjects(rows, {"物理", "化学", "生物"}) == []
+
+    def test_mismatch_reported(self):
+        rows = [
+            {
+                "spname": "临床医学",
+                "sg_info": "首选物理，再选化学/生物(2选1)",
+                "sg_sxk": None,
+            }
+        ]
+        mismatches = check_major_subjects(rows, {"历史", "地理", "政治"})
+        assert len(mismatches) == 1
+        m = mismatches[0]
+        assert m["major"] == "临床医学"
+        assert m["sg_info"]
+        assert "物理" in m["reason"]
+
+    def test_sg_sxk_code_fallback(self):
+        # sg_info 缺失时用 sg_sxk 编码兜底（70000=物理）
+        rows = [{"spname": "法学", "sg_info": None, "sg_sxk": "70000"}]
+        mismatches = check_major_subjects(rows, {"历史", "地理", "政治"})
+        assert len(mismatches) == 1
+        assert "物理" in mismatches[0]["reason"]
+
+    def test_missing_requirement_skipped(self):
+        rows = [{"spname": "汉语言文学", "sg_info": "", "sg_sxk": None}]
+        assert check_major_subjects(rows, {"历史", "地理", "政治"}) == []
+
+    def test_no_user_subjects_skipped(self):
+        # 用户未配置选科：不判不匹配
+        rows = [{"spname": "临床医学", "sg_info": "首选物理", "sg_sxk": None}]
+        assert check_major_subjects(rows, None) == []
+
+    def test_unlimited_matches_anyone(self):
+        rows = [{"spname": "经济学", "sg_info": "不限", "sg_sxk": None}]
+        assert check_major_subjects(rows, {"历史", "地理", "政治"}) == []
