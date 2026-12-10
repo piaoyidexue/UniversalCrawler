@@ -1,0 +1,7 @@
+# 构建产物：容器内由 Maven 重新打包
+target/
+
+# 本地环境与 IDE
+.vscode/
+.idea/
+*.iml

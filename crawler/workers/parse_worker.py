@@ -20,6 +20,7 @@ from sqlalchemy import text
 from trafilatura.meta import reset_caches
 
 from crawler.core.config import settings
+from crawler.intel.constants import is_intel_page
 from crawler.models.schemas import ParsedPageContent
 from crawler.parser.classifier import classify_page
 from crawler.parser.registry import build_default_registry
@@ -186,6 +187,18 @@ class ParseWorker:
                     **{k: v for k, v in parsed.items() if k not in ("page_type", "confidence")},
                 )
                 await self._save_content_and_complete(session, task_id, page_id, model)
+                # 情报类页面：同事务入队 intel extract 任务（幂等，供 intel_worker 消费）
+                if is_intel_page(model.page_type, page.final_url):
+                    await session.execute(
+                        text(
+                            """
+                            INSERT INTO intel_process_task (job_type, page_id, status)
+                            VALUES ('extract', :pid, 'pending')
+                            ON CONFLICT (job_type, page_id) DO NOTHING
+                            """
+                        ),
+                        {"pid": page_id},
+                    )
                 await session.commit()
             except Exception as exc:
                 await session.rollback()

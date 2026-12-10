@@ -472,3 +472,77 @@ class GaokaoPolicyRuleVersion(Base):
     )
 
     __table_args__ = (Index("idx_gprv_rule", "rule_id"),)
+
+
+# ---- 静态内容库（advisor P1：专业百科 / 职业反推 / 生活标签）----
+
+
+class GaokaoMajorWiki(Base):
+    """专业百科（seed 见 crawler.advisor.library_seed，后台可修订）。
+
+    special_id 按名称回填 gaokao_special.special_id（匹配不上为 NULL），
+    不建外键：gaokao_special 是聚合表，测试环境可能被削减为子集。
+    """
+
+    __tablename__ = "gaokao_major_wiki"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    special_id: Mapped[int | None] = mapped_column(Integer)
+    category: Mapped[str] = mapped_column(String(50), nullable=False)
+    subcategory: Mapped[str | None] = mapped_column(String(50))
+    intro: Mapped[str | None] = mapped_column(Text)
+    courses: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    jobs: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    postgrad: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    traits: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    updated_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint("name", name="uk_gmw_name"),
+        Index("idx_gmw_category", "category"),
+        Index("idx_gmw_special", "special_id"),
+    )
+
+
+class GaokaoCareer(Base):
+    """职业条目（职业反推：majors 为专业名列表，指向 GaokaoMajorWiki.name）。"""
+
+    __tablename__ = "gaokao_career"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    category: Mapped[str] = mapped_column(String(50), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text)
+    majors: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    updated_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint("name", name="uk_gc_name"),
+        Index("idx_gc_category", "category"),
+    )
+
+
+class GaokaoLifeTag(Base):
+    """生活标签（majors 由专业百科 traits 反推，见 build_life_tag_seed）。"""
+
+    __tablename__ = "gaokao_life_tag"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    key: Mapped[str] = mapped_column(String(50), nullable=False)
+    name: Mapped[str] = mapped_column(String(50), nullable=False)
+    icon: Mapped[str | None] = mapped_column(String(20))
+    description: Mapped[str | None] = mapped_column(Text)
+    majors: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    updated_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint("key", name="uk_glt_key"),
+        UniqueConstraint("name", name="uk_glt_name"),
+    )

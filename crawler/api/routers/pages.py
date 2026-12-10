@@ -140,16 +140,29 @@ async def retry_failed_urls(
             reset_count=0, task_status=task.task_status, message="no failed urls matched"
         )
 
-    # 1. 重置 URL 状态（清除错误信息与完成时间）
+    # 1. 重置 URL 状态（清除错误信息与完成时间，重试次数 +1）
     await session.execute(
         text(
             """
             UPDATE crawl_url
-            SET status = 'pending', last_error = NULL, completed_at = NULL
+            SET status = 'pending', last_error = NULL, completed_at = NULL,
+                retry_count = retry_count + 1
             WHERE id = ANY(:ids)
             """
         ),
         {"ids": [int(r.id) for r in rows]},
+    )
+    # 1.5 修复任务统计：这些 URL 从 failed 重新入队，失败计数同步扣减
+    # （补抓后按实际结果经 Stats 增量回填：成功 +crawled，再次失败 +failed）
+    await session.execute(
+        text(
+            """
+            UPDATE crawl_task
+            SET failed_urls = GREATEST(failed_urls - :n, 0)
+            WHERE id = :tid
+            """
+        ),
+        {"n": len(rows), "tid": task_id},
     )
     # 2. 写入一次性增量补抓清单（cmd_run 消费后清除）
     retry_entries = [{"url": r.url, "depth": int(r.depth)} for r in rows]

@@ -3,7 +3,8 @@
 import asyncio
 from logging.config import fileConfig
 
-# 注册志愿填报业务模型（gaokao_* 表）到同一 metadata，autogenerate 才能识别
+# 注册业务模型到同一 metadata，autogenerate 才能识别（gaokao_* / ab_* 表）
+import crawler.audiobook.models
 import crawler.gaokao.models  # noqa: F401
 from alembic import context
 from crawler.core.config import settings

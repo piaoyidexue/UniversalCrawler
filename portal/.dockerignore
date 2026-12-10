@@ -1,0 +1,8 @@
+# 依赖与构建产物：容器内由 npm ci 重新安装、npm run build 重新构建
+node_modules/
+dist/
+tsconfig.tsbuildinfo
+
+# 本地环境与 IDE
+.vscode/
+.idea/

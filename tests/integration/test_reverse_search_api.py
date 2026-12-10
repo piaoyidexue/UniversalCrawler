@@ -24,9 +24,7 @@ async def _login_headers(client: AsyncClient) -> dict:
 
 
 async def _search(client: AsyncClient, headers: dict, **params) -> dict:
-    resp = await client.get(
-        "/api/v1/gaokao/reverse-search", params=params, headers=headers
-    )
+    resp = await client.get("/api/v1/gaokao/reverse-search", params=params, headers=headers)
     return resp
 
 
@@ -51,8 +49,7 @@ async def _pick_province(pg_session) -> tuple[int, int | None]:
     type_row = (
         await pg_session.execute(
             text(
-                "SELECT DISTINCT type_id FROM gaokao_score_section "
-                "WHERE province_id = :p LIMIT 1"
+                "SELECT DISTINCT type_id FROM gaokao_score_section WHERE province_id = :p LIMIT 1"
             ),
             {"p": province_id},
         )
@@ -119,9 +116,7 @@ class TestReverseSearch:
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://testserver") as client:
             headers = await _login_headers(client)
-            resp = await _search(
-                client, headers, mode="rank", value=value, province_id=province_id
-            )
+            resp = await _search(client, headers, mode="rank", value=value, province_id=province_id)
 
         assert resp.status_code == 200, resp.text
         data = resp.json()
@@ -163,16 +158,12 @@ class TestReverseSearch:
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://testserver") as client:
             headers = await _login_headers(client)
-            resp = await _search(
-                client, headers, mode="bogus", value=600, province_id=province_id
-            )
+            resp = await _search(client, headers, mode="bogus", value=600, province_id=province_id)
         assert resp.status_code == 422
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://testserver") as client:
             headers = await _login_headers(client)
-            resp = await _search(
-                client, headers, mode="score", value=0, province_id=province_id
-            )
+            resp = await _search(client, headers, mode="score", value=0, province_id=province_id)
         assert resp.status_code == 422
 
     async def test_unknown_province(self, pg_session):
@@ -180,9 +171,7 @@ class TestReverseSearch:
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://testserver") as client:
             headers = await _login_headers(client)
-            resp = await _search(
-                client, headers, mode="score", value=600, province_id=999999
-            )
+            resp = await _search(client, headers, mode="score", value=600, province_id=999999)
         assert resp.status_code == 200, resp.text
         data = resp.json()
         assert data["total"] == 0 and data["items"] == []

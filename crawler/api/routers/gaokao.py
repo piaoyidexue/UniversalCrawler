@@ -296,8 +296,14 @@ _QUICK_MAJOR_LIMIT = 10
 async def quick_search(
     session: DbSession,
     q: str = Query(min_length=1, max_length=50, description="院校名或专业名关键词"),
+    province_id: int | None = Query(
+        default=None, ge=1, description="招生省份（gaokao_province_mode，缺省为多省混排）"
+    ),
 ) -> dict:
     """快速查找：匹配院校/专业并聚合分数、学科排名、相关政策。
+
+    指定 province_id 时，投档线/专业分数线/开设院校分数均按该招生省份过滤
+    （local_province_name），避免多省分数混排误导；缺省保持多省最新年混排。
 
     响应结构：
     - colleges[i]：院校信息 + admissions（最新年投档线）+ catalog_majors（专业目录
@@ -305,6 +311,18 @@ async def quick_search(
     - majors[i]：专业维表行 + schools（开设院校按学科评估优先）+ scores（各校最新年）。
     """
     kw = f"%{q}%"
+
+    province_name: str | None = None
+    if province_id is not None:
+        row = (
+            await session.execute(
+                text("SELECT province_name FROM gaokao_province_mode WHERE province_id = :p"),
+                {"p": province_id},
+            )
+        ).fetchone()
+        province_name = row[0] if row else None
+    prov = "AND local_province_name = :prov" if province_name else ""
+    prov_params = {"prov": province_name} if province_name else {}
 
     college_rows = (
         await session.execute(
@@ -347,7 +365,7 @@ async def quick_search(
         admission_rows = (
             await session.execute(
                 text(
-                    """
+                    f"""
                     WITH ranked AS (
                         SELECT school_id, year, local_province_name, local_type_name,
                                local_batch_name, min, min_section,
@@ -356,14 +374,14 @@ async def quick_search(
                                    ORDER BY year DESC, min_section ASC NULLS LAST
                                ) AS rn
                         FROM gaokao_score_province
-                        WHERE school_id = ANY(:ids)
+                        WHERE school_id = ANY(:ids) {prov}
                     )
                     SELECT school_id, year, local_province_name, local_type_name,
                            local_batch_name, min, min_section
                     FROM ranked WHERE rn <= 3
                     """
                 ),
-                {"ids": college_ids},
+                {"ids": college_ids, **prov_params},
             )
         ).fetchall()
         # 专业目录：学科评估/特色专业标注（有排名优先）
@@ -389,7 +407,7 @@ async def quick_search(
         score_rows = (
             await session.execute(
                 text(
-                    """
+                    f"""
                     WITH ranked AS (
                         SELECT school_id, spname, year, min, min_section, sg_info,
                                local_province_name, local_type_name,
@@ -398,14 +416,14 @@ async def quick_search(
                                    ORDER BY year DESC, min_section ASC NULLS LAST
                                ) AS rn
                         FROM gaokao_score_special
-                        WHERE school_id = ANY(:ids)
+                        WHERE school_id = ANY(:ids) {prov}
                     )
                     SELECT school_id, spname, year, min, min_section, sg_info,
                            local_province_name, local_type_name
                     FROM ranked WHERE rn <= 10
                     """
                 ),
-                {"ids": college_ids},
+                {"ids": college_ids, **prov_params},
             )
         ).fetchall()
         # 政策规则：专业级（rule_key 带冒号）+ 院校级，quote 为章程原文
@@ -483,7 +501,7 @@ async def quick_search(
         major_score_rows = (
             await session.execute(
                 text(
-                    """
+                    f"""
                     WITH ranked AS (
                         SELECT special_id, school_id, spname, year, min, min_section,
                                local_province_name,
@@ -492,14 +510,14 @@ async def quick_search(
                                    ORDER BY year DESC, min_section ASC NULLS LAST
                                ) AS rn
                         FROM gaokao_score_special
-                        WHERE special_id = ANY(:ids)
+                        WHERE special_id = ANY(:ids) {prov}
                     )
                     SELECT special_id, school_id, spname, year, min, min_section,
                            local_province_name
                     FROM ranked WHERE rn = 1
                     """
                 ),
-                {"ids": major_ids},
+                {"ids": major_ids, **prov_params},
             )
         ).fetchall()
 
@@ -517,7 +535,13 @@ async def quick_search(
                 school["latest_score"] = scores_by_major.get(sid, {}).get(school["school_id"])
             major["schools"] = school_list
 
-    return {"query": q, "colleges": colleges, "majors": majors}
+    return {
+        "query": q,
+        "province_id": province_id,
+        "province_name": province_name,
+        "colleges": colleges,
+        "majors": majors,
+    }
 
 
 # ---- 分数/位次反查（输入分数或位次 → 冲稳保院校专业） ----
@@ -577,10 +601,7 @@ async def reverse_search(
 
     max_year = (
         await session.execute(
-            text(
-                "SELECT MAX(year) FROM gaokao_score_special "
-                "WHERE local_province_name = :prov"
-            ),
+            text("SELECT MAX(year) FROM gaokao_score_special WHERE local_province_name = :prov"),
             {"prov": province_name},
         )
     ).scalar_one_or_none()
@@ -639,9 +660,7 @@ async def reverse_search(
                 diff = round(float(item["min"]) - value, 1)
                 if diff >= _RUSH_DIFF[1]:  # 线高于考生分 25+，希望渺茫
                     continue
-                tag = (
-                    "冲" if diff >= _RUSH_DIFF[0] else ("稳" if diff >= _STEADY_DIFF[0] else "保")
-                )
+                tag = "冲" if diff >= _RUSH_DIFF[0] else ("稳" if diff >= _STEADY_DIFF[0] else "保")
                 item["diff"] = diff
             else:
                 ratio = float(item["min_section"]) / value

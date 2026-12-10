@@ -32,6 +32,7 @@ htmlcov/
 
 # IDE
 .idea/
+*/target/
 
 # 本地构建的 MinIO 二进制（通过 scripts/fetch_minio_binaries.ps1 获取）
 docker/bin/

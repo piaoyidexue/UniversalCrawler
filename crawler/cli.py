@@ -25,8 +25,10 @@ from sqlalchemy.pool import NullPool
 from crawler.core.config import settings
 from crawler.core.ssrf_guard import is_safe_url_sync
 from crawler.core.url_normalizer import normalize_url
+from crawler.spiders.ccgp_spider import CcgpSpider
 from crawler.spiders.eol_api_spider import EolApiSpider
 from crawler.spiders.general_spider import GeneralSpider
+from crawler.spiders.ggzy_spider import GgzySpider
 from crawler.spiders.gk_news_spider import GkNewsSpider
 from crawler.spiders.json_api_spider import JsonApiSpider
 from crawler.storage import repositories
@@ -37,21 +39,31 @@ RENDER_MODES = {"http", "browser", "auto"}
 EOL_API_DOMAINS = {"api.eol.cn"}
 # 掌上高考静态数据域名（招生快讯 JSON）：种子全为该域名时使用 GkNewsSpider
 GK_STATIC_DOMAINS = {"static-data.gaokao.cn"}
+# 中国政府采购网（搜索列表 + 公告详情）：种子全为该域名时使用 CcgpSpider
+CCGP_DOMAINS = {"search.ccgp.gov.cn", "www.ccgp.gov.cn"}
+# ggzy 数据服务（result 信封 JSON）：声明 json_api_config 且种子全为该域名时使用 GgzySpider
+GGZY_DATA_DOMAINS = {"data.ggzy.gov.cn"}
 
 
 def _select_spider_class(seed_urls: list[str], json_api_config: dict | None = None):
     """按种子域名与任务配置选择 Spider：
 
-    - 任务声明了 json_api_config（通用 JSON API 模式）-> JsonApiSpider（配置驱动）；
+    - 任务声明了 json_api_config（通用 JSON API 模式）：
+      种子全为 data.ggzy.gov.cn -> GgzySpider（result 信封），否则 JsonApiSpider；
+    - 全为 search/www.ccgp.gov.cn（政府采购公告）-> CcgpSpider（搜索翻页 + 详情扩散）；
     - 全为 api.eol.cn（EOL JSON 接口）-> EolApiSpider（自动翻页）；
     - 全为 static-data.gaokao.cn（掌上高考快讯 JSON）-> GkNewsSpider（列表扩散详情）；
-    - 否则 -> GeneralSpider（HTML 页面）。
+    - 否则 -> GeneralSpider（HTML 页面，官网富集经 parse_hint=company_site 分派）。
 
     混合种子（JSON 接口 + HTML 页面）建议拆分为两个任务，保证采集语义清晰。
     """
-    if json_api_config:
-        return JsonApiSpider
     hosts = {urlsplit(u).hostname or "" for u in seed_urls}
+    if json_api_config:
+        if hosts and hosts <= GGZY_DATA_DOMAINS:
+            return GgzySpider
+        return JsonApiSpider
+    if hosts and hosts <= CCGP_DOMAINS:
+        return CcgpSpider
     if hosts and hosts <= EOL_API_DOMAINS:
         return EolApiSpider
     if hosts and hosts <= GK_STATIC_DOMAINS:
@@ -102,6 +114,7 @@ async def _create_task(
                 max_pages=args.max_pages,
                 render_mode=args.render_mode,
                 json_api_config=json_api_config,
+                parse_hint=getattr(args, "parse_hint", None),
             )
     finally:
         await engine.dispose()
@@ -148,6 +161,7 @@ def cmd_crawl(args) -> None:
         max_depth=args.max_depth,
         render_mode=args.render_mode,
         json_api_config=json_api_config,
+        parse_hint=args.parse_hint,
     )
     process.start()  # 阻塞直至爬取结束（支持 Ctrl+C 优雅退出）
 
@@ -217,6 +231,7 @@ def cmd_run(args) -> None:
         render_mode=task["render_mode"],
         retry_urls=retry_urls,
         json_api_config=json_api_config,
+        parse_hint=config.get("parse_hint") or "auto",
     )
     process.start()  # 阻塞直至爬取结束（SIGTERM 触发 Scrapy 优雅关闭并保存 JOBDIR）
 
@@ -245,6 +260,11 @@ def build_parser() -> argparse.ArgumentParser:
             "通用 JSON API 采集配置（JSON 字符串，声明后走 JsonApiSpider），"
             '如 \'{"pagination":"none","list_path":"data.list"}\''
         ),
+    )
+    crawl.add_argument(
+        "--parse-hint",
+        default=None,
+        help="解析提示（如 company_site）：写入任务配置，离线解析直通分派专用解析器",
     )
     crawl.add_argument("--log-level", default="INFO", help="日志级别")
     crawl.set_defaults(func=cmd_crawl)

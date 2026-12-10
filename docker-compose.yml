@@ -3,11 +3,14 @@
 # - MinIO 官方已下架 Docker Hub/Quay 公开镜像（2026-09），本编排改用
 #   docker/minio.Dockerfile 基于官方 GitHub Releases 二进制本地构建，
 #   仍保持 `docker compose up -d` 一键拉起 + minio-init 自动初始化体验。
-# - 应用容器（crawler / worker / api / crawl-dispatcher）共用根目录 Dockerfile
-#   构建的同一镜像，按命令区分角色；web 为前端镜像（web/Dockerfile）。
+# - 应用容器（crawler / worker / api / crawl-dispatcher / intel-worker）共用根目录
+#   Dockerfile 构建的同一镜像，按命令区分角色；web 为管理端前端镜像（web/Dockerfile）。
+# - 企业情报 SaaS：server（Spring Boot，internal_net 内部服务）+ portal（用户端
+#   nginx 入口 8081，/api 反代 server:8082）；intel-worker 随 worker profile 启用。
 # - 默认 `docker compose up -d --build` 拉起完整后台：
-#   postgres + minio + minio-init + api + crawl-dispatcher + web（8080 单入口），
-#   worker 按 profile 启用：docker compose --profile worker up -d worker
+#   postgres + minio + minio-init + api + crawl-dispatcher + web（8080 管理端入口）
+#   + server + portal（8081 用户端入口），
+#   worker / intel-worker 按 profile 启用：docker compose --profile worker up -d worker intel-worker
 #
 # 网络出站策略说明：
 # - crawl-dispatcher 需出站拉取目标网站：出站流量在应用层受 SSRF 四层校验
@@ -200,6 +203,8 @@ services:
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-change_me_admin_password}
       JWT_SECRET: ${JWT_SECRET:-change_me_jwt_secret_at_least_32_bytes_long}
       JWT_EXPIRE_MINUTES: ${JWT_EXPIRE_MINUTES:-480}
+      # Java SaaS 服务调用 internal API 的共享令牌（X-Service-Token）
+      INTEL_SERVICE_TOKEN: ${INTEL_SERVICE_TOKEN:-dev_intel_service_token_change_me}
       # 生产环境严禁配置 SSRF 豁免（默认空 = 拦截全部私网/环回/元数据地址）
       SSRF_ALLOWED_HOSTS: ${SSRF_ALLOWED_HOSTS:-}
       API_CORS_ORIGINS: ${API_CORS_ORIGINS:-http://localhost:8080}
@@ -283,6 +288,97 @@ services:
         condition: service_healthy
     ports:
       - "${WEB_PORT:-8080}:80"
+    networks:
+      - internal_net
+
+  # ---- 企业情报 SaaS（Java 业务服务 + Vue 用户端 + 情报 Worker） ----
+
+  # Spring Boot SaaS 服务：读写 biz_* 业务表，只读情报表；经 internal REST
+  # 调用 Python api（匹配入队/NLQ 解析）。仅加入 internal_net，统一经 portal 反代。
+  server:
+    build:
+      context: server
+      dockerfile: Dockerfile
+    image: universalcrawler/server:latest
+    container_name: crawler-server
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    environment:
+      SAAS_DB_URL: jdbc:postgresql://postgres:5432/crawler
+      SAAS_DB_USER: crawler
+      SAAS_DB_PASSWORD: ${POSTGRES_PASSWORD}
+      SAAS_JWT_SECRET: ${SAAS_JWT_SECRET:-dev_saas_jwt_secret_change_me_at_least_32_bytes}
+      SAAS_JWT_EXPIRE_MINUTES: ${SAAS_JWT_EXPIRE_MINUTES:-720}
+      SAAS_CORS_ORIGINS: ${SAAS_CORS_ORIGINS:-http://localhost:5174,http://localhost:8081}
+      CRAWLER_API_BASE_URL: http://api:8000
+      INTEL_SERVICE_TOKEN: ${INTEL_SERVICE_TOKEN:-dev_intel_service_token_change_me}
+      TZ: Asia/Shanghai
+    # JRE 镜像无 curl：用 bash /dev/tcp 探测端口（Spring 上下文就绪后才监听）
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8082"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 40s
+    networks:
+      - internal_net
+
+  # 用户端统一入口（Nginx）：静态托管 portal + /api 反向代理至 server 服务。
+  # 浏览器访问 http://localhost:8081 即可使用情报线索平台（与 web 8080 互不影响）。
+  portal:
+    build:
+      context: portal
+      dockerfile: Dockerfile
+    image: universalcrawler/portal:latest
+    container_name: crawler-portal
+    restart: unless-stopped
+    depends_on:
+      server:
+        condition: service_healthy
+    ports:
+      - "${PORTAL_PORT:-8081}:80"
+    networks:
+      - internal_net
+
+  # 常驻情报处理 Worker：SKIP LOCKED 消费 intel_process_task（extract/match），
+  # 与 parse_worker 同 profile 启用：docker compose --profile worker up -d worker intel-worker
+  intel-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: universalcrawler/app:latest
+    container_name: crawler-intel-worker
+    profiles: ["worker"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      PG_DSN: postgresql+asyncpg://crawler:${POSTGRES_PASSWORD}@postgres:5432/crawler
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY}
+      MINIO_SECURE: "false"
+      MINIO_BUCKET: ${MINIO_BUCKET}
+      INTEL_SERVICE_TOKEN: ${INTEL_SERVICE_TOKEN:-dev_intel_service_token_change_me}
+      INTEL_WORKER_BATCH_SIZE: ${INTEL_WORKER_BATCH_SIZE:-10}
+      INTEL_WORKER_POLL_INTERVAL: ${INTEL_WORKER_POLL_INTERVAL:-2.0}
+      INTEL_WORKER_MAX_RETRIES: ${INTEL_WORKER_MAX_RETRIES:-3}
+      # LLM 可插拔：默认关闭 = 规则引擎；配置 OpenAI 兼容端点即启用
+      LLM_ENABLED: ${LLM_ENABLED:-false}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+      TZ: Asia/Shanghai
+    command: ["python", "-m", "crawler.workers.intel_worker"]
     networks:
       - internal_net
 

@@ -222,6 +222,7 @@ async def _create_task_from_config(sch: dict) -> int:
             save_raw=bool(cfg.get("save_raw", True)),
             ignore_query_params=list(cfg.get("ignore_query_params") or []),
             json_api_config=cfg.get("json_api_config"),
+            parse_hint=cfg.get("parse_hint"),
         )
 
 

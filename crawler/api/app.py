@@ -20,13 +20,19 @@ from crawler.advisor.plans import PlanNotFoundError, PlanValidationError
 from crawler.api.auth import router as auth_router
 from crawler.api.routers.advisor import router as advisor_router
 from crawler.api.routers.advisor import share_router as advisor_share_router
+from crawler.api.routers.audiobook import router as audiobook_router
 from crawler.api.routers.contents import router as contents_router
 from crawler.api.routers.gaokao import router as gaokao_router
+from crawler.api.routers.internal import router as internal_router
+from crawler.api.routers.library import router as library_router
 from crawler.api.routers.pages import router as pages_router
 from crawler.api.routers.schedules import router as schedules_router
+from crawler.api.routers.sources import router as sources_router
 from crawler.api.routers.system import router as system_router
 from crawler.api.routers.tasks import router as tasks_router
 from crawler.api.schemas import ErrorResponse
+from crawler.audiobook.sync_service import TICK_INTERVAL_SECONDS as AB_TICK_INTERVAL_SECONDS
+from crawler.audiobook.sync_service import service as audiobook_service
 from crawler.core.config import settings
 from crawler.gaokao.service import TICK_INTERVAL_SECONDS
 from crawler.gaokao.service import service as gaokao_service
@@ -45,13 +51,25 @@ async def _gaokao_sync_loop() -> None:
             logger.exception("gaokao periodic sync tick failed")
 
 
+async def _audiobook_sync_loop() -> None:
+    """有声书 daemon：每次 tick 先做到期自动下架，再按配置触发采集。"""
+    while True:
+        await asyncio.sleep(AB_TICK_INTERVAL_SECONDS)
+        try:
+            await audiobook_service.tick_schedule()
+        except Exception:
+            logger.exception("audiobook periodic sync tick failed")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """应用生命周期：复用全局连接池，关闭时优雅释放（杜绝连接泄漏）。"""
     logger.info("api starting (pg=%s)", settings.pg_dsn)
     sync_task = asyncio.create_task(_gaokao_sync_loop())
+    ab_sync_task = asyncio.create_task(_audiobook_sync_loop())
     yield
     sync_task.cancel()
+    ab_sync_task.cancel()
     await engine.dispose()
     logger.info("api stopped, engine disposed")
 
@@ -79,8 +97,12 @@ app.include_router(contents_router)
 app.include_router(system_router)
 app.include_router(schedules_router)
 app.include_router(gaokao_router)
+app.include_router(library_router)
 app.include_router(advisor_share_router)  # 公开分享（不鉴权）
 app.include_router(advisor_router)
+app.include_router(internal_router)  # Java SaaS 内部服务（X-Service-Token）
+app.include_router(sources_router)
+app.include_router(audiobook_router)  # 有声书平台（ab_*）
 
 
 @app.exception_handler(HTTPException)

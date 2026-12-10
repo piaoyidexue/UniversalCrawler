@@ -80,6 +80,11 @@ class TaskCreateRequest(BaseModel):
     json_api_config: JsonApiConfig | None = Field(
         default=None, description="通用 JSON API 采集配置（声明后走 JsonApiSpider，免写专用代码）"
     )
+    parse_hint: str | None = Field(
+        default=None,
+        max_length=50,
+        description="解析提示（如 company_site）：离线解析直通分派专用解析器，缺省 auto",
+    )
 
 
 class TaskCreateResponse(BaseModel):
@@ -441,6 +446,11 @@ class ScheduleTaskConfig(BaseModel):
     json_api_config: JsonApiConfig | None = Field(
         default=None, description="通用 JSON API 采集配置（声明后走 JsonApiSpider，免写专用代码）"
     )
+    parse_hint: str | None = Field(
+        default=None,
+        max_length=50,
+        description="解析提示（如 company_site）：离线解析直通分派专用解析器，缺省 auto",
+    )
 
 
 class ScheduleCreateRequest(BaseModel):
@@ -593,3 +603,108 @@ class AdvisorProfileUpdate(BaseModel):
     subject1: str | None = Field(default=None, max_length=20)
     subject2: str | None = Field(default=None, max_length=20)
     subject3: str | None = Field(default=None, max_length=20)
+
+
+# ---- 静态内容库（advisor P1）----
+
+
+class LifeTagMatchRequest(BaseModel):
+    """生活标签匹配请求（标签 key 列表，多选打分）。"""
+
+    keys: list[str] = Field(min_length=1, max_length=30, description="生活标签 key 列表")
+
+
+# ---- 企业情报：内部服务 API（M4，X-Service-Token 鉴权）----
+
+
+class NlqParseRequest(BaseModel):
+    """自然语言找客户解析请求。"""
+
+    text: str = Field(min_length=1, max_length=2000, description="自然语言获客诉求")
+
+
+class MatchEnqueueResponse(BaseModel):
+    """活动匹配任务入队响应（已有在队任务时幂等返回）。"""
+
+    task_id: int
+    campaign_id: int
+    status: str  # queued / already_queued
+    message: str
+
+
+# ---- 企业情报：数据源注册中心（M4，admin JWT）----
+
+
+class SourceCreateRequest(BaseModel):
+    """新建数据源请求（含授权台账字段）。"""
+
+    source_code: str = Field(min_length=1, max_length=100, pattern=r"^[a-z0-9_]+$")
+    source_name: str = Field(min_length=1, max_length=255)
+    category: str = Field(min_length=1, max_length=64)
+    base_url: str | None = Field(default=None, max_length=512)
+    adapter_type: Literal["ccgp", "ggzy", "website", "json_api"]
+    config: dict = Field(default_factory=dict)
+    license_reference: str | None = Field(default=None, max_length=255)
+    terms_url: str | None = Field(default=None, max_length=512)
+    rate_limit_hint: str | None = Field(default=None, max_length=255)
+    enabled: bool = True
+
+
+class SourceUpdateRequest(BaseModel):
+    """更新数据源请求（仅更新传入字段；source_code 不可改）。"""
+
+    source_name: str | None = Field(default=None, min_length=1, max_length=255)
+    category: str | None = Field(default=None, min_length=1, max_length=64)
+    base_url: str | None = Field(default=None, max_length=512)
+    adapter_type: Literal["ccgp", "ggzy", "website", "json_api"] | None = None
+    config: dict | None = None
+    license_reference: str | None = Field(default=None, max_length=255)
+    terms_url: str | None = Field(default=None, max_length=512)
+    rate_limit_hint: str | None = Field(default=None, max_length=255)
+    enabled: bool | None = None
+
+
+class SourceItem(BaseModel):
+    """数据源列表/详情项（schedule_id 取自 config 关联键）。"""
+
+    id: int
+    source_code: str
+    source_name: str
+    category: str
+    base_url: str | None
+    adapter_type: str
+    config: dict
+    license_reference: str | None
+    terms_url: str | None
+    rate_limit_hint: str | None
+    enabled: bool
+    last_crawled_at: dt.datetime | None
+    created_at: dt.datetime
+    updated_at: dt.datetime
+    schedule_id: int | None = None
+
+
+class SourceCollectResponse(BaseModel):
+    """按数据源生成采集任务响应。"""
+
+    source_code: str
+    task_ids: list[int]
+    message: str
+
+
+class SourceScheduleRequest(BaseModel):
+    """数据源关联调度计划请求（任务模板由数据源配置自动生成）。"""
+
+    schedule_type: Literal["interval", "cron"]
+    interval_seconds: int | None = Field(default=None, ge=60, le=31_536_000)
+    cron_expr: str | None = Field(default=None, min_length=1, max_length=100)
+
+
+class SourceScheduleResponse(BaseModel):
+    """数据源调度关联响应。"""
+
+    source_code: str
+    schedule_id: int
+    name: str
+    next_run_at: dt.datetime
+    message: str

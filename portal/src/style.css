@@ -1,0 +1,51 @@
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+  background: #f5f6fa;
+}
+
+.page {
+  padding: 16px;
+}
+
+.page-title {
+  font-size: 18px;
+  font-weight: 600;
+  margin-bottom: 12px;
+}
+
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 12px;
+}
+
+.card-block {
+  background: #fff;
+  border-radius: 8px;
+  padding: 16px;
+}
+
+.muted {
+  color: rgba(0, 0, 0, 0.45);
+}
+
+.mono {
+  font-family: 'SFMono-Regular', Consolas, monospace;
+  font-size: 12px;
+}
+
+.evidence-item {
+  border-left: 3px solid #d9d9d9;
+  padding: 4px 12px;
+  margin-bottom: 10px;
+}
+
+.section-label {
+  font-weight: 600;
+  margin: 12px 0 8px;
+}

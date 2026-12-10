@@ -28,6 +28,7 @@ from crawler.api.schemas import (
 )
 from crawler.core.ssrf_guard import is_safe_url_async
 from crawler.core.url_normalizer import normalize_url
+from crawler.models.schemas import PAGE_TYPES
 from crawler.workers import schedule_engine
 
 logger = logging.getLogger(__name__)
@@ -60,6 +61,12 @@ async def _validate_seed_urls(seed_urls: list[str]) -> list[str]:
             raise HTTPException(status_code=400, detail=f"seed url blocked by SSRF guard: {url}")
         normalized.append(url)
     return normalized
+
+
+def _validate_parse_hint(parse_hint: str | None) -> None:
+    """解析提示必须是已注册页面类型（与任务创建接口同等级约束）。"""
+    if parse_hint and parse_hint not in PAGE_TYPES:
+        raise HTTPException(status_code=422, detail=f"invalid parse_hint: {parse_hint}")
 
 
 def _resolve_rule(body: ScheduleCreateRequest) -> tuple[int | None, str | None]:
@@ -156,6 +163,7 @@ async def create_schedule(
     """创建调度计划：SSRF 校验模板种子 -> 计算初始 next_run_at -> 写入 crawl_schedule。"""
     interval_seconds, cron_expr = _resolve_rule(body)
     seed_urls = await _validate_seed_urls(body.task_config.seed_urls)
+    _validate_parse_hint(body.task_config.parse_hint)
     next_run_at = _next_run_at_now(body.schedule_type, interval_seconds, cron_expr)
 
     task_config = body.task_config.model_dump()
@@ -217,6 +225,7 @@ async def update_schedule(
     await _lock_schedule(session, schedule_id)
     interval_seconds, cron_expr = _resolve_rule(body)
     seed_urls = await _validate_seed_urls(body.task_config.seed_urls)
+    _validate_parse_hint(body.task_config.parse_hint)
     next_run_at = _next_run_at_now(body.schedule_type, interval_seconds, cron_expr)
 
     task_config = body.task_config.model_dump()

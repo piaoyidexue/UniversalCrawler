@@ -1,0 +1,51 @@
+server:
+  port: ${SAAS_PORT:8082}
+
+spring:
+  application:
+    name: saas-server
+  datasource:
+    # 与 Python 采集侧共享同一 PostgreSQL 库（Alembic 单一 DDL 所有权）
+    url: ${SAAS_DB_URL:jdbc:postgresql://localhost:5432/crawler}
+    username: ${SAAS_DB_USER:crawler}
+    password: ${SAAS_DB_PASSWORD:${POSTGRES_PASSWORD:change_me_strong_password}}
+    hikari:
+      maximum-pool-size: 10
+      pool-name: saas-pool
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    open-in-view: false
+    properties:
+      hibernate:
+        jdbc:
+          time_zone: UTC
+  jackson:
+    default-property-inclusion: non_null
+    # 与 Python FastAPI 侧一致：请求/响应统一 snake_case
+    property-naming-strategy: SNAKE_CASE
+
+saas:
+  jwt:
+    # HS256 密钥至少 32 字节，生产必须经 env 注入
+    secret: ${SAAS_JWT_SECRET:dev_saas_jwt_secret_change_me_at_least_32_bytes}
+    expire-minutes: ${SAAS_JWT_EXPIRE_MINUTES:720}
+  # portal Vite dev 端口 + nginx 单入口
+  cors-origins: ${SAAS_CORS_ORIGINS:http://localhost:5174,http://localhost:8081}
+  python:
+    # 本地开发经 web nginx 代理（api 容器无宿主端口）；compose 内设为 http://api:8000
+    base-url: ${CRAWLER_API_BASE_URL:http://localhost:8080}
+    service-token: ${INTEL_SERVICE_TOKEN:dev_intel_service_token_change_me}
+  alert:
+    # 预警扫描间隔（毫秒），默认 5 分钟
+    scan-fixed-delay-ms: ${SAAS_ALERT_SCAN_DELAY_MS:300000}
+    # 首次扫描回看窗口（天）
+    initial-lookback-days: 7
+    # 单轮扫描信号上限
+    max-signals-per-scan: 5000
+
+springdoc:
+  api-docs:
+    path: /v3/api-docs
+  swagger-ui:
+    path: /swagger-ui.html

@@ -22,10 +22,12 @@ class GenericParser(BaseParser):
 
     def parse(self, html: str, url: str) -> dict:
         try:
-            sel = Selector(text=html)
+            # 强制 html 类型：parsel 对 JSON 文本会自动建 json 选择器，
+            # 后续 css 调用招 ValueError（专用 JSON 解析失败降级时命中）
+            sel = Selector(text=html, type="html")
         except Exception:
             logger.warning("selector parse failed for %s", url)
-            sel = Selector(text="")
+            sel = Selector(text="", type="html")
 
         title = (
             sel.css('meta[property="og:title"]::attr(content)').get()

@@ -54,6 +54,7 @@ class GeneralSpider(scrapy.Spider):
         max_depth: int = 3,
         render_mode: str = "auto",
         retry_urls: list[dict] | None = None,
+        parse_hint: str = "auto",
         *args,
         **kwargs,
     ):
@@ -65,6 +66,9 @@ class GeneralSpider(scrapy.Spider):
         self.render_mode = render_mode
         # 增量补抓清单：[{url, depth}]，带 dont_filter=True 绕过 JOBDIR dupefilter
         self.retry_urls = retry_urls or []
+        # 任务级解析提示（如 company_site）：写入 Item 供离线解析直通分派；
+        # 请求级 meta["parse_hint"] 优先（子类按页面类型覆盖）
+        self.parse_hint = parse_hint or "auto"
 
     def _build_request_meta(
         self, depth: int, origin_url: str, source_url: str | None = None
@@ -142,6 +146,39 @@ class GeneralSpider(scrapy.Spider):
             "last_error": str(reason)[:500],
         }
 
+    def _build_page_item(self, response, discovered_links: list) -> dict:
+        """构造 HTML 页面 Item：请求级 parse_hint 优先于任务级。"""
+        content_type = response.headers.get("Content-Type", b"").decode("latin1").lower()
+        duration_ms = int(
+            (time.monotonic() - response.meta.get("start_time", time.monotonic())) * 1000
+        )
+        fetch_method = "playwright" if response.meta.get("playwright") else "scrapy_http"
+        # Playwright 渲染后的响应体固定为 utf-8
+        encoding = "utf-8" if fetch_method == "playwright" else response.encoding
+        item = {
+            "task_id": self.task_id,
+            "origin_url": response.meta.get("origin_url", response.url),
+            "normalized_url": normalize_url(response.meta.get("origin_url", response.url)),
+            "source_url": response.meta.get("source_url"),
+            "final_url": response.url,
+            "status_code": response.status,
+            "content_type": content_type.split(";")[0].strip(),
+            "encoding": encoding,
+            "body": response.body,
+            "headers": {
+                k.decode("latin1"): [v.decode("latin1") for v in vals]
+                for k, vals in response.headers.items()
+            },
+            "fetch_method": fetch_method,
+            "fetch_duration": duration_ms,
+            "depth": response.meta.get("depth", 0),
+            "discovered_links": discovered_links,
+        }
+        hint = response.meta.get("parse_hint") or self.parse_hint
+        if hint and hint != "auto":
+            item["parse_hint"] = hint
+        return item
+
     def parse(self, response):
         # 非 2xx（WAF 拦截等）或下载异常：产出失败 Item 供 pipeline 落库，不提取链接
         if response.status >= 400 or response.meta.get("download_error"):
@@ -152,14 +189,7 @@ class GeneralSpider(scrapy.Spider):
         if "text/html" not in content_type and "application/xhtml+xml" not in content_type:
             return
 
-        duration_ms = int(
-            (time.monotonic() - response.meta.get("start_time", time.monotonic())) * 1000
-        )
         current_depth = response.meta.get("depth", 0)
-        fetch_method = "playwright" if response.meta.get("playwright") else "scrapy_http"
-        # Playwright 渲染后的响应体固定为 utf-8
-        encoding = "utf-8" if fetch_method == "playwright" else response.encoding
-
         discovered_links = []
         if current_depth < self.max_depth:
             for a_tag in response.css("a[href]"):
@@ -187,22 +217,4 @@ class GeneralSpider(scrapy.Spider):
                     ),
                 )
 
-        yield {
-            "task_id": self.task_id,
-            "origin_url": response.meta.get("origin_url", response.url),
-            "normalized_url": normalize_url(response.meta.get("origin_url", response.url)),
-            "source_url": response.meta.get("source_url"),
-            "final_url": response.url,
-            "status_code": response.status,
-            "content_type": content_type.split(";")[0].strip(),
-            "encoding": encoding,
-            "body": response.body,
-            "headers": {
-                k.decode("latin1"): [v.decode("latin1") for v in vals]
-                for k, vals in response.headers.items()
-            },
-            "fetch_method": fetch_method,
-            "fetch_duration": duration_ms,
-            "depth": current_depth,
-            "discovered_links": discovered_links,
-        }
+        yield self._build_page_item(response, discovered_links)

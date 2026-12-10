@@ -30,6 +30,7 @@ from crawler.api.schemas import (
 )
 from crawler.core.ssrf_guard import is_safe_url_async
 from crawler.core.url_normalizer import normalize_url
+from crawler.models.schemas import PAGE_TYPES
 from crawler.storage import repositories
 
 logger = logging.getLogger(__name__)
@@ -155,6 +156,10 @@ async def create_task(body: TaskCreateRequest, session: DbSession) -> TaskCreate
                 ),
             )
 
+    # 解析提示校验：必须是已注册的页面类型（离线解析直通分派，非法值会落库失败）
+    if body.parse_hint and body.parse_hint not in PAGE_TYPES:
+        raise HTTPException(status_code=422, detail=f"invalid parse_hint: {body.parse_hint}")
+
     task_id = await repositories.TaskRepository.create_task(
         session,
         task_name=body.task_name,
@@ -167,6 +172,7 @@ async def create_task(body: TaskCreateRequest, session: DbSession) -> TaskCreate
         save_raw=body.save_raw,
         ignore_query_params=body.ignore_query_params,
         json_api_config=json_api_config,
+        parse_hint=body.parse_hint,
     )
     logger.info("task %s created via api: %s", task_id, body.task_name)
     return TaskCreateResponse(

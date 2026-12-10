@@ -37,6 +37,7 @@ class TaskRepository:
         save_raw: bool = True,
         ignore_query_params: list[str] | None = None,
         json_api_config: dict | None = None,
+        parse_hint: str | None = None,
     ) -> int:
         """创建任务并写入种子 URL，返回 task_id。"""
         config = {
@@ -46,6 +47,8 @@ class TaskRepository:
         }
         if json_api_config:
             config["json_api_config"] = json_api_config
+        if parse_hint:
+            config["parse_hint"] = parse_hint
         row = (
             await session.execute(
                 text(
@@ -331,12 +334,18 @@ class PageRepository:
         ).fetchone()
         page_id = int(page_row.id)
 
-        # 更新 crawl_url 状态
+        # 更新 crawl_url 状态（completed 时清除历史失败信息，修复重试成功的记录）。
+        # last_error 赋值按状态在 Python 端分支：若让 :status 同时出现在 SET 与 CASE
+        # 比较中，asyncpg 会对其推断出 varchar/text 两种类型报 AmbiguousParameterError。
+        clear_error = url_status == "completed"
         await session.execute(
             text(
-                """
+                f"""
                 UPDATE crawl_url
-                SET status = :status, completed_at = NOW(), retry_count = retry_count
+                SET status = :status,
+                    completed_at = NOW(),
+                    last_error = {"NULL" if clear_error else "last_error"},
+                    retry_count = retry_count
                 WHERE id = :url_id
                 """
             ),
