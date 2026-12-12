@@ -256,3 +256,53 @@ class AbReviewLogItem(BaseModel):
     reason: str | None
     context: dict
     created_at: dt.datetime
+
+
+# ---- 分类管理 ----
+
+
+class AbCategoryCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    parent_id: int | None = None
+    sort_order: int = 0
+
+
+class AbCategoryUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=100)
+    parent_id: int | None = None
+    # parent_id=None 语义为"不修改"，移回顶级须显式置 clear_parent=True
+    clear_parent: bool = False
+    sort_order: int | None = None
+
+
+class AbBookCategoryRequest(BaseModel):
+    category_id: int | None = None
+
+
+# ---- 音频资产与播放 ----
+
+
+class AbAssetItem(BaseModel):
+    id: int
+    file_name: str | None
+    storage_provider: str | None
+    storage_key: str
+    format: str | None
+    duration_seconds: int | None
+    file_size: int | None
+    checksum: str | None
+    processing_status: int
+    created_at: dt.datetime
+    chapter_id: int | None = None
+    chapter_no: int | None = None
+    chapter_title: str | None = None
+
+
+class AbPlayTokenRequest(BaseModel):
+    chapter_id: int | None = None
+    region: str = Field(default="CN", max_length=16)
+
+
+class AbPlayTokenResponse(BaseModel):
+    token: str
+    expires_at: dt.datetime

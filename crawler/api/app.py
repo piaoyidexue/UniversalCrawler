@@ -21,11 +21,15 @@ from crawler.api.auth import router as auth_router
 from crawler.api.routers.advisor import router as advisor_router
 from crawler.api.routers.advisor import share_router as advisor_share_router
 from crawler.api.routers.audiobook import router as audiobook_router
+from crawler.api.routers.bt import router as bt_router
+from crawler.api.routers.bt_dht import router as bt_dht_router
 from crawler.api.routers.contents import router as contents_router
 from crawler.api.routers.gaokao import router as gaokao_router
 from crawler.api.routers.internal import router as internal_router
 from crawler.api.routers.library import router as library_router
 from crawler.api.routers.pages import router as pages_router
+from crawler.api.routers.pan import router as pan_router
+from crawler.api.routers.resfinder import router as resfinder_router
 from crawler.api.routers.schedules import router as schedules_router
 from crawler.api.routers.sources import router as sources_router
 from crawler.api.routers.system import router as system_router
@@ -33,6 +37,8 @@ from crawler.api.routers.tasks import router as tasks_router
 from crawler.api.schemas import ErrorResponse
 from crawler.audiobook.sync_service import TICK_INTERVAL_SECONDS as AB_TICK_INTERVAL_SECONDS
 from crawler.audiobook.sync_service import service as audiobook_service
+from crawler.bt.collect_service import TICK_INTERVAL_SECONDS as BT_TICK_INTERVAL_SECONDS
+from crawler.bt.collect_service import service as bt_service
 from crawler.core.config import settings
 from crawler.gaokao.service import TICK_INTERVAL_SECONDS
 from crawler.gaokao.service import service as gaokao_service
@@ -61,15 +67,27 @@ async def _audiobook_sync_loop() -> None:
             logger.exception("audiobook periodic sync tick failed")
 
 
+async def _bt_collect_loop() -> None:
+    """BT 资源发现 daemon：按 bt_config 单行配置定期触发多源采集。"""
+    while True:
+        await asyncio.sleep(BT_TICK_INTERVAL_SECONDS)
+        try:
+            await bt_service.tick_schedule()
+        except Exception:
+            logger.exception("bt periodic collect tick failed")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """应用生命周期：复用全局连接池，关闭时优雅释放（杜绝连接泄漏）。"""
     logger.info("api starting (pg=%s)", settings.pg_dsn)
     sync_task = asyncio.create_task(_gaokao_sync_loop())
     ab_sync_task = asyncio.create_task(_audiobook_sync_loop())
+    bt_collect_task = asyncio.create_task(_bt_collect_loop())
     yield
     sync_task.cancel()
     ab_sync_task.cancel()
+    bt_collect_task.cancel()
     await engine.dispose()
     logger.info("api stopped, engine disposed")
 
@@ -103,6 +121,10 @@ app.include_router(advisor_router)
 app.include_router(internal_router)  # Java SaaS 内部服务（X-Service-Token）
 app.include_router(sources_router)
 app.include_router(audiobook_router)  # 有声书平台（ab_*）
+app.include_router(bt_router)  # BT 资源发现（bt_*）
+app.include_router(bt_dht_router)  # DHT 网络观测（bt_dht_*）
+app.include_router(resfinder_router)  # 资源发现管理（res_*）
+app.include_router(pan_router)  # 公开网盘搜索（不鉴权，限流）
 
 
 @app.exception_handler(HTTPException)

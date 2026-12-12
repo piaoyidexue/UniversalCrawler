@@ -5,7 +5,8 @@ from logging.config import fileConfig
 
 # 注册业务模型到同一 metadata，autogenerate 才能识别（gaokao_* / ab_* 表）
 import crawler.audiobook.models
-import crawler.gaokao.models  # noqa: F401
+import crawler.gaokao.models
+import crawler.resfinder.models  # noqa: F401
 from alembic import context
 from crawler.core.config import settings
 from crawler.models.tables import Base

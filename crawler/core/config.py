@@ -111,6 +111,43 @@ class Settings(BaseSettings):
     ab_collect_delay: float = Field(default=1.0, validation_alias="AB_COLLECT_DELAY")
     ab_collect_max_retries: int = Field(default=3, validation_alias="AB_COLLECT_MAX_RETRIES")
 
+    # 资源发现模块（res_*）：凭据缺失时对应渠道保持禁用，不阻塞其他源
+    res_tg_api_id: int = Field(default=0, validation_alias="RES_TG_API_ID")
+    res_tg_api_hash: str = Field(default="", validation_alias="RES_TG_API_HASH")
+    res_tg_string_session: str = Field(default="", validation_alias="RES_TG_STRING_SESSION")
+    res_github_token: str = Field(default="", validation_alias="RES_GITHUB_TOKEN")
+    res_brave_key: str = Field(default="", validation_alias="RES_BRAVE_KEY")
+    res_google_cse_key: str = Field(default="", validation_alias="RES_GOOGLE_CSE_KEY")
+    res_discord_bot_token: str = Field(default="", validation_alias="RES_DISCORD_BOT_TOKEN")
+    res_reddit_client_id: str = Field(default="", validation_alias="RES_REDDIT_CLIENT_ID")
+    res_reddit_client_secret: str = Field(default="", validation_alias="RES_REDDIT_CLIENT_SECRET")
+    # 采集限速与重试、实时插件超时、公开搜索限流、探活节奏
+    res_collect_delay: float = Field(default=1.0, validation_alias="RES_COLLECT_DELAY")
+    res_collect_max_retries: int = Field(default=3, validation_alias="RES_COLLECT_MAX_RETRIES")
+    res_plugin_timeout_ms: int = Field(default=4000, validation_alias="RES_PLUGIN_TIMEOUT_MS")
+    res_public_rate_per_minute: int = Field(
+        default=20, validation_alias="RES_PUBLIC_RATE_PER_MINUTE"
+    )
+    res_public_daily_quota: int = Field(default=200, validation_alias="RES_PUBLIC_DAILY_QUOTA")
+    res_alive_interval_hours: int = Field(default=24, validation_alias="RES_ALIVE_INTERVAL_HOURS")
+    res_alive_batch_size: int = Field(default=50, validation_alias="RES_ALIVE_BATCH_SIZE")
+    res_worker_poll_interval: float = Field(
+        default=5.0, validation_alias="RES_WORKER_POLL_INTERVAL"
+    )
+
+    # BT 资源发现模块（bt_*）：采集限速/重试与元数据 Worker 参数
+    bt_collect_delay: float = Field(default=1.0, validation_alias="BT_COLLECT_DELAY")
+    bt_collect_max_retries: int = Field(default=3, validation_alias="BT_COLLECT_MAX_RETRIES")
+    bt_worker_poll_interval: float = Field(default=3.0, validation_alias="BT_WORKER_POLL_INTERVAL")
+    bt_worker_batch_size: int = Field(default=4, validation_alias="BT_WORKER_BATCH_SIZE")
+    bt_worker_max_retries: int = Field(default=3, validation_alias="BT_WORKER_MAX_RETRIES")
+    bt_metadata_timeout: int = Field(default=90, validation_alias="BT_METADATA_TIMEOUT")
+    bt_max_concurrent_tasks: int = Field(default=4, validation_alias="BT_MAX_CONCURRENT_TASKS")
+    # libtorrent 监听接口：默认随机端口（多实例不冲突）；DHT/Tracker 出站 UDP/TCP
+    bt_listen_interfaces: str = Field(
+        default="0.0.0.0:0,[::]:0", validation_alias="BT_LISTEN_INTERFACES"
+    )
+
 
 # 模块级单例：进程内共享同一份配置
 settings = Settings()

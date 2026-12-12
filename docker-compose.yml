@@ -3,14 +3,16 @@
 # - MinIO 官方已下架 Docker Hub/Quay 公开镜像（2026-09），本编排改用
 #   docker/minio.Dockerfile 基于官方 GitHub Releases 二进制本地构建，
 #   仍保持 `docker compose up -d` 一键拉起 + minio-init 自动初始化体验。
-# - 应用容器（crawler / worker / api / crawl-dispatcher / intel-worker）共用根目录
-#   Dockerfile 构建的同一镜像，按命令区分角色；web 为管理端前端镜像（web/Dockerfile）。
+# - 应用容器（crawler / worker / api / crawl-dispatcher / intel-worker / resfinder-worker）
+#   共用根目录 Dockerfile 构建的同一镜像，按命令区分角色；web 为管理端前端镜像（web/Dockerfile），
+#   pan 为公开网盘搜索前端镜像（pan/Dockerfile，8082）。
 # - 企业情报 SaaS：server（Spring Boot，internal_net 内部服务）+ portal（用户端
 #   nginx 入口 8081，/api 反代 server:8082）；intel-worker 随 worker profile 启用。
 # - 默认 `docker compose up -d --build` 拉起完整后台：
 #   postgres + minio + minio-init + api + crawl-dispatcher + web（8080 管理端入口）
 #   + server + portal（8081 用户端入口），
-#   worker / intel-worker 按 profile 启用：docker compose --profile worker up -d worker intel-worker
+#   worker / intel-worker / resfinder-worker 按 profile 启用：
+#   docker compose --profile worker up -d worker intel-worker resfinder-worker
 #
 # 网络出站策略说明：
 # - crawl-dispatcher 需出站拉取目标网站：出站流量在应用层受 SSRF 四层校验
@@ -291,6 +293,23 @@ services:
     networks:
       - internal_net
 
+  # 公开网盘搜索前端（Nginx）：静态托管 pan + /api 反代至 api。
+  # 浏览器访问 http://localhost:8082 即可使用公开搜索（无鉴权，后端限流）。
+  pan:
+    build:
+      context: pan
+      dockerfile: Dockerfile
+    image: universalcrawler/pan:latest
+    container_name: crawler-pan
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "${PAN_PORT:-8082}:80"
+    networks:
+      - internal_net
+
   # ---- 企业情报 SaaS（Java 业务服务 + Vue 用户端 + 情报 Worker） ----
 
   # Spring Boot SaaS 服务：读写 biz_* 业务表，只读情报表；经 internal REST
@@ -379,6 +398,93 @@ services:
       LLM_MODEL: ${LLM_MODEL:-}
       TZ: Asia/Shanghai
     command: ["python", "-m", "crawler.workers.intel_worker"]
+    networks:
+      - internal_net
+
+  # 常驻 BT 元数据 Worker：SKIP LOCKED 消费 bt_metadata_task，libtorrent 只取
+  # 元数据不下载文件（upload_mode）。需要出站 UDP/TCP（DHT/Tracker/Peer），
+  # 生产环境建议单独划 egress 网络并限制目标端口范围。
+  # 启用：docker compose --profile worker up -d bt-worker
+  bt-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: universalcrawler/app:latest
+    container_name: crawler-bt-worker
+    profiles: ["worker"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PG_DSN: postgresql+asyncpg://crawler:${POSTGRES_PASSWORD}@postgres:5432/crawler
+      BT_WORKER_BATCH_SIZE: ${BT_WORKER_BATCH_SIZE:-4}
+      BT_WORKER_POLL_INTERVAL: ${BT_WORKER_POLL_INTERVAL:-3.0}
+      BT_WORKER_MAX_RETRIES: ${BT_WORKER_MAX_RETRIES:-3}
+      BT_METADATA_TIMEOUT: ${BT_METADATA_TIMEOUT:-90}
+      BT_MAX_CONCURRENT_TASKS: ${BT_MAX_CONCURRENT_TASKS:-4}
+      TZ: Asia/Shanghai
+    command: ["python", "-m", "crawler.workers.bt_worker"]
+    networks:
+      - internal_net
+
+  # 常驻 DHT 观测 Worker：libtorrent 常驻 DHT 会话 bootstrap + 路由表观测
+  # + BEP 51 sample_infohashes 采样（受 bt_config 速率/预算/interval 约束）。
+  # 需要出站 UDP（DHT）。启用：docker compose --profile worker up -d dht-worker
+  dht-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: universalcrawler/app:latest
+    container_name: crawler-dht-worker
+    profiles: ["worker"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PG_DSN: postgresql+asyncpg://crawler:${POSTGRES_PASSWORD}@postgres:5432/crawler
+      TZ: Asia/Shanghai
+    command: ["python", "-m", "crawler.workers.dht_worker"]
+    networks:
+      - internal_net
+
+  # 常驻资源发现 Worker：Telegram 长驻监听 + 周期采集 tick + 探活 tick + 熔断恢复。
+  # 凭据缺失时对应渠道自动跳过（Telegram 监听不启动），不阻塞其余采集。
+  # 启用：docker compose --profile worker up -d resfinder-worker
+  resfinder-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: universalcrawler/app:latest
+    container_name: crawler-resfinder-worker
+    profiles: ["worker"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PG_DSN: postgresql+asyncpg://crawler:${POSTGRES_PASSWORD}@postgres:5432/crawler
+      # Telegram 长驻监听凭据（缺失则跳过监听，仅周期采集）
+      RES_TG_API_ID: ${RES_TG_API_ID:-0}
+      RES_TG_API_HASH: ${RES_TG_API_HASH:-}
+      RES_TG_STRING_SESSION: ${RES_TG_STRING_SESSION:-}
+      # 可选渠道凭据（缺失时对应源保持禁用）
+      RES_GITHUB_TOKEN: ${RES_GITHUB_TOKEN:-}
+      RES_BRAVE_KEY: ${RES_BRAVE_KEY:-}
+      RES_GOOGLE_CSE_KEY: ${RES_GOOGLE_CSE_KEY:-}
+      RES_DISCORD_BOT_TOKEN: ${RES_DISCORD_BOT_TOKEN:-}
+      RES_REDDIT_CLIENT_ID: ${RES_REDDIT_CLIENT_ID:-}
+      RES_REDDIT_CLIENT_SECRET: ${RES_REDDIT_CLIENT_SECRET:-}
+      # 采集/探活/限速调优
+      RES_COLLECT_DELAY: ${RES_COLLECT_DELAY:-1.0}
+      RES_COLLECT_MAX_RETRIES: ${RES_COLLECT_MAX_RETRIES:-3}
+      RES_PLUGIN_TIMEOUT_MS: ${RES_PLUGIN_TIMEOUT_MS:-4000}
+      RES_ALIVE_INTERVAL_HOURS: ${RES_ALIVE_INTERVAL_HOURS:-24}
+      RES_ALIVE_BATCH_SIZE: ${RES_ALIVE_BATCH_SIZE:-50}
+      RES_WORKER_POLL_INTERVAL: ${RES_WORKER_POLL_INTERVAL:-5.0}
+      TZ: Asia/Shanghai
+    command: ["python", "-m", "crawler.workers.resfinder_worker"]
     networks:
       - internal_net
 
